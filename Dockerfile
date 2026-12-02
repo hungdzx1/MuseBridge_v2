@@ -1,7 +1,7 @@
-FROM rust:1.86-bookworm AS builder
+FROM rust:bookworm AS builder
 WORKDIR /app
 
-COPY Cargo.toml ./
+COPY Cargo.toml Cargo.lock ./
 RUN mkdir src && echo "fn main() {}" > src/main.rs && echo "pub fn placeholder() {}" > src/lib.rs
 RUN cargo build --release || true
 
