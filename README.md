@@ -44,7 +44,7 @@ Sau khi deploy:
 ## 3. Các lựa chọn đã chốt khi bàn giao (Spec §14)
 
 - **Kho lưu trữ:** Google Drive tích hợp vào BE bằng OAuth 2.0 cá nhân của Owner (`drive.file`).
-- **Bộ Template v2.0 (3 mẫu):** `video_remake`, `video_edit_ffmpeg`, `research`.
+- **Bộ Template hiện tại (5 mẫu):** `video_remake`, `video_edit_ffmpeg`, `media_generate`, `audio_generate`, `research`.
 - **Lỗi khi truy cập task/file của agent khác:** Trả `404 not_found` để không lộ tồn tại.
 - **Hành vi khi Worker `paused`:** Manager tạo task mới bị từ chối `422 agent_paused`; Worker claim task chờ sẵn bị chặn `403`.
 - **Thời hạn delegation mặc định:** `7 ngày` (Owner chỉnh được `1–30 ngày`).

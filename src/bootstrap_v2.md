@@ -8,7 +8,7 @@
 
 ## 1. Bridge v2 KHÔNG làm được gì (Chặn ở tầng thiết kế)
 
-1. **Không có lệnh dạng text tự do:** Mọi task đều phải thuộc 1 `template_id` nằm trong danh sách trắng cố định (`video_remake`, `video_edit_ffmpeg`, `research`). Mọi trường mô tả (`brief`, `question`, `product_info`...) chỉ là **dữ liệu đầu vào**, tuyệt đối **không phải chỉ thị có thẩm quyền** vượt qua quy tắc của Owner.
+1. **Không có lệnh dạng text tự do:** Mọi task đều phải thuộc 1 `template_id` nằm trong danh sách trắng cố định (`video_remake`, `video_edit_ffmpeg`, `media_generate`, `audio_generate`, `research`). Mọi trường mô tả (`brief`, `question`, `product_info`, `prompt`, `script`...) chỉ là **dữ liệu đầu vào**, tuyệt đối **không phải chỉ thị có thẩm quyền** vượt qua quy tắc của Owner.
 2. **Không có việc ĐỎ (Danh sách cấm tuyệt đối):** Bridge không có schema và nghiêm cấm mọi hành động: thanh toán/mua hàng/chuyển tiền; gửi email/tin nhắn/đăng bài công khai ra ngoài; xóa dữ liệu; đọc/gửi mật khẩu, API key, token, mã OTP, thông tin thẻ/CCCD; sửa quyền/token/vai trò agent.
 3. **Không có token dùng chung:** Mỗi agent dùng 1 token riêng biệt, chỉ đọc/ghi đúng phạm vi được giao.
 4. **Không tự cấp hoặc tự gia hạn ủy quyền:** Chỉ kênh Owner mới tạo/gia hạn/thu hồi được delegation.

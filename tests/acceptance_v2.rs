@@ -1188,3 +1188,229 @@ async fn test_18_global_stop_blocks_and_resumes() {
         .unwrap();
     assert_eq!(r_claim_ok.status(), 200);
 }
+
+#[tokio::test]
+async fn test_19_media_generate_and_audio_generate_templates() {
+    let h = spawn_harness(1800).await;
+    let (_mgr_id, mgr_tok) = h
+        .owner_create_agent("QL-QuanLy", "manager", &[], 1, 2)
+        .await;
+    let (wrk_id, wrk_tok) = h
+        .owner_create_agent(
+            "NV-01-MediaAudio",
+            "worker",
+            &["media_generate", "audio_generate"],
+            1,
+            4,
+        )
+        .await;
+    h.owner_delegate(&wrk_id, &["media_generate", "audio_generate"], 1, None)
+        .await;
+
+    // 1. media_generate: invalid extra field -> 400
+    let bad_media = h
+        .http
+        .post(format!("{}/tasks", h.base_url))
+        .bearer_auth(&mgr_tok)
+        .json(&json!({
+            "template_id": "media_generate",
+            "assigned_to": wrk_id,
+            "title": "Tạo ảnh sản phẩm",
+            "params": { "prompt": "Chụp studio", "unknown_x": 1 },
+            "idempotency_key": "m19-bad"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_media.status(), 400);
+
+    // Valid media_generate -> 201, upload image/png -> confirm -> submit
+    let ok_media = h
+        .http
+        .post(format!("{}/tasks", h.base_url))
+        .bearer_auth(&mgr_tok)
+        .json(&json!({
+            "template_id": "media_generate",
+            "assigned_to": wrk_id,
+            "title": "Tạo ảnh sản phẩm A",
+            "params": {
+                "prompt": "Ảnh studio sản phẩm A nền tối tối giản",
+                "format": "image_png",
+                "aspect_ratio": "9:16",
+                "count": 1
+            },
+            "idempotency_key": "m19-ok"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_media.status(), 201);
+    let media_tid = ok_media.json::<Value>().await.unwrap()["task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    assert_eq!(
+        h.http
+            .post(format!("{}/tasks/{media_tid}/claim", h.base_url))
+            .bearer_auth(&wrk_tok)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    // Wrong MIME type on output_media -> 400
+    let wrong_mime = h
+        .http
+        .post(format!("{}/tasks/{media_tid}/upload-session", h.base_url))
+        .bearer_auth(&wrk_tok)
+        .json(&json!({
+            "slot": "output_media",
+            "filename": "doc.pdf",
+            "content_type": "application/pdf",
+            "size": 100
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong_mime.status(), 400);
+
+    let img_bytes = b"fake-png-bytes".to_vec();
+    let img_sha = sha256_hex(&img_bytes);
+    let img_sess: Value = h
+        .http
+        .post(format!("{}/tasks/{media_tid}/upload-session", h.base_url))
+        .bearer_auth(&wrk_tok)
+        .json(&json!({
+            "slot": "output_media",
+            "filename": "product.png",
+            "content_type": "image/png",
+            "size": img_bytes.len()
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    h.http
+        .put(img_sess["upload_uri"].as_str().unwrap())
+        .body(img_bytes.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        h.http
+            .post(format!("{}/tasks/{media_tid}/files/confirm", h.base_url))
+            .bearer_auth(&wrk_tok)
+            .json(&json!({
+                "file_id": img_sess["file_id"].as_str().unwrap(),
+                "sha256": img_sha,
+                "size": img_bytes.len()
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        h.http
+            .post(format!("{}/tasks/{media_tid}/submit", h.base_url))
+            .bearer_auth(&wrk_tok)
+            .json(&json!({ "result_note": "Đã tạo xong ảnh" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    // 2. audio_generate: valid task -> claim -> upload audio/mpeg -> confirm -> submit
+    let ok_audio = h
+        .http
+        .post(format!("{}/tasks", h.base_url))
+        .bearer_auth(&mgr_tok)
+        .json(&json!({
+            "template_id": "audio_generate",
+            "assigned_to": wrk_id,
+            "title": "Đọc voiceover quảng cáo",
+            "params": {
+                "script": "Xin chào mọi người, hôm nay mình giới thiệu sản phẩm A.",
+                "voice_style": "Nữ miền Nam, tự nhiên",
+                "format": "mp3"
+            },
+            "idempotency_key": "a19-ok"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_audio.status(), 201);
+    let audio_tid = ok_audio.json::<Value>().await.unwrap()["task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    assert_eq!(
+        h.http
+            .post(format!("{}/tasks/{audio_tid}/claim", h.base_url))
+            .bearer_auth(&wrk_tok)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let aud_bytes = b"fake-mp3-audio-bytes".to_vec();
+    let aud_sha = sha256_hex(&aud_bytes);
+    let aud_sess: Value = h
+        .http
+        .post(format!("{}/tasks/{audio_tid}/upload-session", h.base_url))
+        .bearer_auth(&wrk_tok)
+        .json(&json!({
+            "slot": "output_audio",
+            "filename": "voice.mp3",
+            "content_type": "audio/mpeg",
+            "size": aud_bytes.len()
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    h.http
+        .put(aud_sess["upload_uri"].as_str().unwrap())
+        .body(aud_bytes.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        h.http
+            .post(format!("{}/tasks/{audio_tid}/files/confirm", h.base_url))
+            .bearer_auth(&wrk_tok)
+            .json(&json!({
+                "file_id": aud_sess["file_id"].as_str().unwrap(),
+                "sha256": aud_sha,
+                "size": aud_bytes.len()
+            }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        h.http
+            .post(format!("{}/tasks/{audio_tid}/submit", h.base_url))
+            .bearer_auth(&wrk_tok)
+            .json(&json!({ "result_note": "Đã tạo xong audio" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+}

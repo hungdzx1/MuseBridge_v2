@@ -20,6 +20,8 @@ pub fn list_templates() -> Vec<TemplateInfo> {
     vec![
         get_template("video_remake").unwrap(),
         get_template("video_edit_ffmpeg").unwrap(),
+        get_template("media_generate").unwrap(),
+        get_template("audio_generate").unwrap(),
         get_template("research").unwrap(),
     ]
 }
@@ -77,6 +79,38 @@ pub fn get_template(template_id: &str) -> Option<TemplateInfo> {
                 "audio/wav",
             ],
             max_input_bytes: DEFAULT_MAX_FILE_BYTES,
+        }),
+        "media_generate" => Some(TemplateInfo {
+            template_id: "media_generate",
+            description: "Tạo ảnh/media từ mô tả prompt và ảnh tham chiếu (nếu có)",
+            default_risk: RiskTier::Green,
+            output_slots: vec![OutputSlotSpec {
+                slot: "output_media".to_string(),
+                content_type: "image/png,image/jpeg,image/webp,video/mp4".to_string(),
+                max_bytes: DEFAULT_MAX_FILE_BYTES,
+                required: true,
+            }],
+            allowed_input_types: vec!["image/jpeg", "image/png", "image/webp"],
+            max_input_bytes: 50 * 1024 * 1024, // 50 MB
+        }),
+        "audio_generate" => Some(TemplateInfo {
+            template_id: "audio_generate",
+            description: "Tạo âm thanh, giọng đọc (voiceover) hoặc nhạc nền từ kịch bản/mô tả",
+            default_risk: RiskTier::Green,
+            output_slots: vec![OutputSlotSpec {
+                slot: "output_audio".to_string(),
+                content_type: "audio/mpeg,audio/wav,audio/mp4,audio/ogg".to_string(),
+                max_bytes: 50 * 1024 * 1024, // 50 MB
+                required: true,
+            }],
+            allowed_input_types: vec![
+                "audio/mpeg",
+                "audio/wav",
+                "audio/mp4",
+                "audio/ogg",
+                "text/plain",
+            ],
+            max_input_bytes: 50 * 1024 * 1024, // 50 MB
         }),
         "research" => Some(TemplateInfo {
             template_id: "research",
@@ -154,6 +188,47 @@ pub fn validate_params(template_id: &str, params: &Value) -> Result<TemplateInfo
                 ],
             )?;
         }
+        "media_generate" => {
+            check_allowed_keys(obj, &["prompt", "format", "aspect_ratio", "count"])?;
+            req_string(obj, "prompt", 1, 4000)?;
+            opt_enum_str(
+                obj,
+                "format",
+                &["image_png", "image_jpeg", "image_webp", "video_mp4"],
+            )?;
+            opt_enum_str(
+                obj,
+                "aspect_ratio",
+                &["9:16", "16:9", "1:1", "4:3", "3:4"],
+            )?;
+            if let Some(cnt) = obj.get("count") {
+                let n = cnt.as_u64().ok_or_else(|| {
+                    ApiError::bad_request("invalid_params", "'count' phải là số nguyên dương")
+                })?;
+                if !(1..=4).contains(&n) {
+                    return Err(ApiError::bad_request(
+                        "invalid_params",
+                        "'count' phải nằm trong khoảng 1..=4",
+                    ));
+                }
+            }
+        }
+        "audio_generate" => {
+            check_allowed_keys(obj, &["script", "voice_style", "format"])?;
+            req_string(obj, "script", 1, 4000)?;
+            if let Some(vs) = obj.get("voice_style") {
+                let s = vs.as_str().ok_or_else(|| {
+                    ApiError::bad_request("invalid_params", "'voice_style' phải là chuỗi")
+                })?;
+                if s.chars().count() > 500 {
+                    return Err(ApiError::bad_request(
+                        "invalid_params",
+                        "'voice_style' vượt quá 500 ký tự",
+                    ));
+                }
+            }
+            opt_enum_str(obj, "format", &["mp3", "wav", "m4a", "ogg"])?;
+        }
         "research" => {
             check_allowed_keys(obj, &["question", "sources_hint"])?;
             req_string(obj, "question", 1, 2000)?;
@@ -215,6 +290,26 @@ fn req_string(
         return Err(ApiError::bad_request(
             "invalid_params",
             format!("'{field}' vượt quá giới hạn {max_chars} ký tự"),
+        ));
+    }
+    Ok(())
+}
+
+fn opt_enum_str(
+    obj: &serde_json::Map<String, Value>,
+    field: &str,
+    allowed: &[&str],
+) -> Result<(), ApiError> {
+    let Some(v) = obj.get(field) else {
+        return Ok(());
+    };
+    let s = v.as_str().ok_or_else(|| {
+        ApiError::bad_request("invalid_params", format!("'{field}' phải là chuỗi"))
+    })?;
+    if !allowed.iter().any(|a| *a == s) {
+        return Err(ApiError::bad_request(
+            "invalid_params",
+            format!("Giá trị '{s}' không hợp lệ cho '{field}'"),
         ));
     }
     Ok(())
@@ -327,7 +422,11 @@ pub fn validate_upload_slot(
         )));
     }
 
-    if !clean_ct.eq_ignore_ascii_case(&spec.content_type) {
+    if !spec
+        .content_type
+        .split(',')
+        .any(|allowed_ct| clean_ct.eq_ignore_ascii_case(allowed_ct.trim()))
+    {
         return Err(ApiError::bad_request(
             "invalid_content_type",
             format!(
