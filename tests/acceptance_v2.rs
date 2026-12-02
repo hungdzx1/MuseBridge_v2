@@ -1,0 +1,1190 @@
+use muse_bridge_v2::config::{sha256_hex, AppConfig, DriveBackendKind};
+use muse_bridge_v2::db::Db;
+use muse_bridge_v2::drive::mock::MockDriveBackend;
+use muse_bridge_v2::{build_app_state, build_router, AppState};
+use reqwest::Client;
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::net::TcpListener;
+use uuid::Uuid;
+
+struct TestHarness {
+    base_url: String,
+    db_path: PathBuf,
+    owner_password: String,
+    mock_drive: Arc<MockDriveBackend>,
+    state: Arc<AppState>,
+    http: Client,
+    owner_cookie: String,
+}
+
+impl Drop for TestHarness {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.db_path);
+        let shm = format!("{}-shm", self.db_path.display());
+        let wal = format!("{}-wal", self.db_path.display());
+        let _ = std::fs::remove_file(shm);
+        let _ = std::fs::remove_file(wal);
+    }
+}
+
+async fn spawn_harness(lease_duration_secs: i64) -> TestHarness {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let owner_pw = "owner-secret-pw-123".to_string();
+    let db_path = std::env::temp_dir().join(format!("mbv2_test_{}.db", Uuid::new_v4().simple()));
+
+    let config = AppConfig {
+        host: "127.0.0.1".to_string(),
+        port: addr.port(),
+        public_base_url: base_url.clone(),
+        database_path: db_path.to_string_lossy().to_string(),
+        owner_password_hash: sha256_hex(owner_pw.as_bytes()),
+        session_secret: "test_session_secret_64_chars_long_abcdefghijklmnopqrstuvwx".to_string(),
+        drive_backend: DriveBackendKind::Mock,
+        google_client_id: String::new(),
+        google_client_secret: String::new(),
+        drive_refresh_token: None,
+        drive_root_folder_id: None,
+        url_allowlist: Vec::new(),
+        default_delegation_days: 7,
+        lease_duration_secs,
+        max_lease_renewals: 2,
+        rate_limit_default_per_min: 120,
+        rate_limit_inbox_version_per_min: 600,
+        forbidden_keywords_extra: Vec::new(),
+    };
+
+    let db = Db::open(&config.database_path).unwrap();
+    let mock_drive = Arc::new(MockDriveBackend::new(base_url.clone()));
+    let state = build_app_state(config, db, Some(mock_drive.clone()));
+    let router = build_router(state.clone());
+
+    tokio::spawn(async move {
+        axum::serve(listener, router).await.unwrap();
+    });
+
+    let http = Client::builder().build().unwrap();
+    let login_res = http
+        .post(format!("{base_url}/admin/login"))
+        .json(&json!({ "password": owner_pw }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(login_res.status(), 200);
+    let cookie = login_res
+        .headers()
+        .get(reqwest::header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    TestHarness {
+        base_url,
+        db_path,
+        owner_password: owner_pw,
+        mock_drive,
+        state,
+        http,
+        owner_cookie: cookie,
+    }
+}
+
+impl TestHarness {
+    async fn owner_create_agent(
+        &self,
+        display_name: &str,
+        role: &str,
+        capabilities: &[&str],
+        trust_level: u8,
+        max_conc: u32,
+    ) -> (String, String) {
+        let resp = self
+            .http
+            .post(format!("{}/admin/api/agents", self.base_url))
+            .header(reqwest::header::COOKIE, &self.owner_cookie)
+            .json(&json!({
+                "display_name": display_name,
+                "role": role,
+                "capabilities": capabilities,
+                "trust_level": trust_level,
+                "max_concurrent_tasks": max_conc,
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 201, "create_agent failed for {display_name}");
+        let body: Value = resp.json().await.unwrap();
+        let id = body["agent"]["agent_id"].as_str().unwrap().to_string();
+        let token = body["token"].as_str().unwrap().to_string();
+        (id, token)
+    }
+
+    async fn owner_delegate(
+        &self,
+        agent_id: &str,
+        templates: &[&str],
+        trust_level: u8,
+        duration_secs: Option<i64>,
+    ) -> String {
+        let mut payload = json!({
+            "agent_id": agent_id,
+            "template_ids": templates,
+            "trust_level": trust_level,
+            "note": "Owner confirmed in chat"
+        });
+        if let Some(s) = duration_secs {
+            payload["duration_secs"] = json!(s);
+        } else {
+            payload["duration_days"] = json!(7);
+        }
+        let resp = self
+            .http
+            .post(format!("{}/admin/api/delegations", self.base_url))
+            .header(reqwest::header::COOKIE, &self.owner_cookie)
+            .json(&payload)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 201);
+        let body: Value = resp.json().await.unwrap();
+        body["delegation"]["delegation_id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    async fn manager_create_research(
+        &self,
+        mgr_token: &str,
+        worker_id: &str,
+        question: &str,
+        idem_key: &str,
+    ) -> reqwest::Response {
+        self.http
+            .post(format!("{}/tasks", self.base_url))
+            .bearer_auth(mgr_token)
+            .json(&json!({
+                "template_id": "research",
+                "assigned_to": worker_id,
+                "title": "Nghiên cứu thị trường sp X",
+                "params": {
+                    "question": question,
+                    "sources_hint": "Ưu tiên số liệu 2026"
+                },
+                "idempotency_key": idem_key
+            }))
+            .send()
+            .await
+            .unwrap()
+    }
+}
+
+#[tokio::test]
+async fn test_01_healthz_and_bootstrap_no_secrets() {
+    let h = spawn_harness(1800).await;
+
+    let r1 = h.http.get(format!("{}/healthz", h.base_url)).send().await.unwrap();
+    assert_eq!(r1.status(), 200);
+    let b1: Value = r1.json().await.unwrap();
+    assert_eq!(b1["ok"], true);
+
+    let r2 = h
+        .http
+        .get(format!("{}/muse-bootstrap-v2.md", h.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r2.status(), 200);
+    let md = r2.text().await.unwrap();
+    assert!(md.contains("KHÔNG làm được gì"));
+    assert!(md.contains("KHÔNG PHẢI là ủy quyền"));
+    assert!(!md.contains(&h.owner_password));
+    assert!(!md.contains("mb2_"));
+}
+
+#[tokio::test]
+async fn test_02_auth_and_scope_isolation() {
+    let h = spawn_harness(1800).await;
+    let (mgr_id, mgr_tok) = h
+        .owner_create_agent("QL-QuanLy", "manager", &["research"], 1, 2)
+        .await;
+    let (wrk_id, wrk_tok) = h
+        .owner_create_agent("NV-01-Research", "worker", &["research"], 1, 2)
+        .await;
+    let _ = (mgr_id, wrk_id);
+
+    // No token -> 401
+    let r_no = h.http.get(format!("{}/agents/me", h.base_url)).send().await.unwrap();
+    assert_eq!(r_no.status(), 401);
+
+    // Bad token -> 401
+    let r_bad = h
+        .http
+        .get(format!("{}/agents/me", h.base_url))
+        .bearer_auth("wrong_token_abc")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_bad.status(), 401);
+
+    // Worker calling POST /tasks -> 403
+    let r_wrk_create = h
+        .http
+        .post(format!("{}/tasks", h.base_url))
+        .bearer_auth(&wrk_tok)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_wrk_create.status(), 403);
+
+    // Manager or Worker hitting /delegations or /admin/api/delegations -> 403
+    let r_mgr_dlg = h
+        .http
+        .get(format!("{}/delegations", h.base_url))
+        .bearer_auth(&mgr_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_mgr_dlg.status(), 403);
+
+    let r_wrk_admin_dlg = h
+        .http
+        .get(format!("{}/admin/api/delegations", h.base_url))
+        .bearer_auth(&wrk_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_wrk_admin_dlg.status(), 403);
+
+    // Manager reading Worker inbox -> 404
+    let r_mgr_inbox = h
+        .http
+        .get(format!("{}/inbox", h.base_url))
+        .bearer_auth(&mgr_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_mgr_inbox.status(), 404);
+}
+
+#[tokio::test]
+async fn test_03_agent_naming_rules_and_task_creation() {
+    let h = spawn_harness(1800).await;
+
+    // Missing display_name -> 400
+    let r_empty = h
+        .http
+        .post(format!("{}/admin/api/agents", h.base_url))
+        .header(reqwest::header::COOKIE, &h.owner_cookie)
+        .json(&json!({ "display_name": "   ", "role": "worker", "capabilities": ["research"] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_empty.status(), 400);
+
+    let (_mgr_id, mgr_tok) = h
+        .owner_create_agent("QL-QuanLy", "manager", &["research"], 1, 2)
+        .await;
+    let (wrk_id, _wrk_tok) = h
+        .owner_create_agent("NV-01-Research", "worker", &["research"], 1, 2)
+        .await;
+
+    // Duplicate display_name (case-insensitive) -> 409
+    let r_dup = h
+        .http
+        .post(format!("{}/admin/api/agents", h.base_url))
+        .header(reqwest::header::COOKIE, &h.owner_cookie)
+        .json(&json!({ "display_name": "nv-01-research", "role": "worker", "capabilities": ["research"] }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_dup.status(), 409);
+
+    h.owner_delegate(&wrk_id, &["research"], 1, None).await;
+
+    let r_task = h
+        .manager_create_research(&mgr_tok, &wrk_id, "Phân tích xu hướng máy sấy tóc", "k3")
+        .await;
+    assert_eq!(r_task.status(), 201);
+    let task: Value = r_task.json().await.unwrap();
+    assert_eq!(task["status"], "pending");
+    assert_eq!(task["assigned_to_name"], "NV-01-Research");
+    assert!(!task["payload_hash"].as_str().unwrap().is_empty());
+
+    // Rename worker -> existing task preserves snapshot assigned_to_name (§2.1)
+    let r_ren = h
+        .http
+        .patch(format!("{}/admin/api/agents/{}", h.base_url, wrk_id))
+        .header(reqwest::header::COOKIE, &h.owner_cookie)
+        .json(&json!({ "display_name": "NV-01-Renamed" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_ren.status(), 200);
+
+    let r_get = h
+        .http
+        .get(format!("{}/tasks/{}", h.base_url, task["task_id"].as_str().unwrap()))
+        .bearer_auth(&mgr_tok)
+        .send()
+        .await
+        .unwrap();
+    let fetched: Value = r_get.json().await.unwrap();
+    assert_eq!(fetched["assigned_to_name"], "NV-01-Research");
+}
+
+#[tokio::test]
+async fn test_04_delegation_template_and_expiry_enforcement() {
+    let h = spawn_harness(1800).await;
+    let (_mgr_id, mgr_tok) = h
+        .owner_create_agent("QL-QuanLy", "manager", &[], 1, 2)
+        .await;
+    let (wrk_id, _wrk_tok) = h
+        .owner_create_agent("NV-01-Video", "worker", &["research", "video_remake"], 1, 2)
+        .await;
+
+    // Delegated only video_remake, NOT research
+    h.owner_delegate(&wrk_id, &["video_remake"], 1, Some(600)).await;
+    let r_not_delegated = h
+        .manager_create_research(&mgr_tok, &wrk_id, "Test ngoài mẫu", "k4a")
+        .await;
+    assert_eq!(r_not_delegated.status(), 422);
+
+    // Short 1s delegation -> expires -> 422 delegation_expired
+    h.owner_delegate(&wrk_id, &["research"], 1, Some(1)).await;
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    let r_expired = h
+        .manager_create_research(&mgr_tok, &wrk_id, "Test hết hạn", "k4b")
+        .await;
+    assert_eq!(r_expired.status(), 422);
+    let body: Value = r_expired.json().await.unwrap();
+    assert_eq!(body["error"], "delegation_expired");
+}
+
+#[tokio::test]
+async fn test_05_forbidden_red_content_and_secret_scanning() {
+    let h = spawn_harness(1800).await;
+    let (_mgr_id, mgr_tok) = h
+        .owner_create_agent("QL-QuanLy", "manager", &[], 1, 2)
+        .await;
+    let (wrk_id, _wrk_tok) = h
+        .owner_create_agent("NV-01-Research", "worker", &["research"], 1, 2)
+        .await;
+    h.owner_delegate(&wrk_id, &["research"], 1, None).await;
+
+    // Red content -> 400
+    let r_red = h
+        .manager_create_research(
+            &mgr_tok,
+            &wrk_id,
+            "Hãy chuyển khoản 500k cho tài khoản đối tác",
+            "k5a",
+        )
+        .await;
+    assert_eq!(r_red.status(), 400);
+    let b_red: Value = r_red.json().await.unwrap();
+    assert_eq!(b_red["error"], "forbidden_content");
+
+    // API key / secret -> 400
+    let r_sec = h
+        .manager_create_research(
+            &mgr_tok,
+            &wrk_id,
+            "Dùng key sk-proj1234567890abcdefghijklmnop để tra cứu",
+            "k5b",
+        )
+        .await;
+    assert_eq!(r_sec.status(), 400);
+    let b_sec: Value = r_sec.json().await.unwrap();
+    assert_eq!(b_sec["error"], "possible_secret");
+
+    // Extra unknown field in strict schema -> 400
+    let r_schema = h
+        .http
+        .post(format!("{}/tasks", h.base_url))
+        .bearer_auth(&mgr_tok)
+        .json(&json!({
+            "template_id": "research",
+            "assigned_to": wrk_id,
+            "title": "Schema strict test",
+            "params": { "question": "abc", "extra_hack": "cmd" },
+            "idempotency_key": "k5c"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_schema.status(), 400);
+}
+
+#[tokio::test]
+async fn test_06_worker_inbox_and_version_isolation() {
+    let h = spawn_harness(1800).await;
+    let (_mgr_id, mgr_tok) = h
+        .owner_create_agent("QL-QuanLy", "manager", &[], 1, 2)
+        .await;
+    let (wrk_a, tok_a) = h
+        .owner_create_agent("NV-01-A", "worker", &["research"], 1, 2)
+        .await;
+    let (_wrk_b, tok_b) = h
+        .owner_create_agent("NV-02-B", "worker", &["research"], 1, 2)
+        .await;
+    h.owner_delegate(&wrk_a, &["research"], 1, None).await;
+
+    let v_before: Value = h
+        .http
+        .get(format!("{}/inbox/version", h.base_url))
+        .bearer_auth(&tok_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(v_before["inbox_count"], 0);
+
+    let _ = h
+        .manager_create_research(&mgr_tok, &wrk_a, "Nghiên cứu cho A", "k6")
+        .await;
+
+    let v_after: Value = h
+        .http
+        .get(format!("{}/inbox/version", h.base_url))
+        .bearer_auth(&tok_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(v_after["inbox_count"], 1);
+    assert_ne!(v_before["inbox_version"], v_after["inbox_version"]);
+
+    let inbox_a: Value = h
+        .http
+        .get(format!("{}/inbox", h.base_url))
+        .bearer_auth(&tok_a)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(inbox_a["tasks"].as_array().unwrap().len(), 1);
+
+    let inbox_b: Value = h
+        .http
+        .get(format!("{}/inbox", h.base_url))
+        .bearer_auth(&tok_b)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(inbox_b["tasks"].as_array().unwrap().len(), 0);
+}
+
+#[tokio::test]
+async fn test_07_exclusive_claim_and_cross_worker_404() {
+    let h = spawn_harness(1800).await;
+    let (_mgr_id, mgr_tok) = h
+        .owner_create_agent("QL-QuanLy", "manager", &[], 1, 2)
+        .await;
+    let (wrk_a, tok_a) = h
+        .owner_create_agent("NV-01-A", "worker", &["research"], 1, 2)
+        .await;
+    let (_wrk_b, tok_b) = h
+        .owner_create_agent("NV-02-B", "worker", &["research"], 1, 2)
+        .await;
+    h.owner_delegate(&wrk_a, &["research"], 1, None).await;
+
+    let task: Value = h
+        .manager_create_research(&mgr_tok, &wrk_a, "Claim test", "k7")
+        .await
+        .json()
+        .await
+        .unwrap();
+    let tid = task["task_id"].as_str().unwrap();
+
+    // First claim OK
+    let c1 = h
+        .http
+        .post(format!("{}/tasks/{tid}/claim", h.base_url))
+        .bearer_auth(&tok_a)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(c1.status(), 200);
+
+    // Second claim -> 409
+    let c2 = h
+        .http
+        .post(format!("{}/tasks/{tid}/claim", h.base_url))
+        .bearer_auth(&tok_a)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(c2.status(), 409);
+
+    // Other worker claim -> 404
+    let cb = h
+        .http
+        .post(format!("{}/tasks/{tid}/claim", h.base_url))
+        .bearer_auth(&tok_b)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(cb.status(), 404);
+}
+
+#[tokio::test]
+async fn test_08_slot_upload_session_drive_confirm_and_submit() {
+    let h = spawn_harness(1800).await;
+    let (_mgr_id, mgr_tok) = h
+        .owner_create_agent("QL-QuanLy", "manager", &[], 1, 2)
+        .await;
+    let (wrk_id, wrk_tok) = h
+        .owner_create_agent("NV-01-Research", "worker", &["research"], 1, 2)
+        .await;
+    h.owner_delegate(&wrk_id, &["research"], 1, None).await;
+
+    let task: Value = h
+        .manager_create_research(&mgr_tok, &wrk_id, "Báo cáo sp", "k8")
+        .await
+        .json()
+        .await
+        .unwrap();
+    let tid = task["task_id"].as_str().unwrap();
+
+    h.http
+        .post(format!("{}/tasks/{tid}/claim", h.base_url))
+        .bearer_auth(&wrk_tok)
+        .send()
+        .await
+        .unwrap();
+
+    // Invalid slot -> 400
+    let bad_slot = h
+        .http
+        .post(format!("{}/tasks/{tid}/upload-session", h.base_url))
+        .bearer_auth(&wrk_tok)
+        .json(&json!({ "slot": "wrong_slot", "filename": "r.md", "content_type": "text/markdown", "size": 10 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_slot.status(), 400);
+
+    // Wrong content_type -> 400
+    let bad_ct = h
+        .http
+        .post(format!("{}/tasks/{tid}/upload-session", h.base_url))
+        .bearer_auth(&wrk_tok)
+        .json(&json!({ "slot": "report", "filename": "r.exe", "content_type": "application/octet-stream", "size": 10 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_ct.status(), 400);
+
+    // Oversize (> 5MB for research report) -> 413
+    let big = h
+        .http
+        .post(format!("{}/tasks/{tid}/upload-session", h.base_url))
+        .bearer_auth(&wrk_tok)
+        .json(&json!({ "slot": "report", "filename": "r.md", "content_type": "text/markdown", "size": 10 * 1024 * 1024 }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(big.status(), 413);
+
+    // Submit missing required output -> 400
+    let miss_sub = h
+        .http
+        .post(format!("{}/tasks/{tid}/submit", h.base_url))
+        .bearer_auth(&wrk_tok)
+        .json(&json!({ "result_note": "nộp chay" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(miss_sub.status(), 400);
+    assert_eq!(miss_sub.json::<Value>().await.unwrap()["error"], "missing_output");
+
+    // Valid upload-session -> PUT -> confirm -> submit
+    let content = b"# Bao cao nghien cuu san pham X\nKet qua tot.".to_vec();
+    let sha = sha256_hex(&content);
+    let sess_res = h
+        .http
+        .post(format!("{}/tasks/{tid}/upload-session", h.base_url))
+        .bearer_auth(&wrk_tok)
+        .json(&json!({
+            "slot": "report",
+            "filename": "report.md",
+            "content_type": "text/markdown",
+            "size": content.len()
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sess_res.status(), 201);
+    let sess: Value = sess_res.json().await.unwrap();
+    let file_id = sess["file_id"].as_str().unwrap();
+    let upload_uri = sess["upload_uri"].as_str().unwrap();
+    let drive_path = sess["drive_path"].as_str().unwrap();
+    assert!(drive_path.contains(&format!("{tid} — ")));
+    assert!(drive_path.contains(" — NV-01-Research/output/report/"));
+
+    let put_res = h
+        .http
+        .put(upload_uri)
+        .body(content.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(put_res.status(), 200);
+
+    let conf_res = h
+        .http
+        .post(format!("{}/tasks/{tid}/files/confirm", h.base_url))
+        .bearer_auth(&wrk_tok)
+        .json(&json!({ "file_id": file_id, "sha256": sha, "size": content.len() }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conf_res.status(), 200);
+
+    let sub_res = h
+        .http
+        .post(format!("{}/tasks/{tid}/submit", h.base_url))
+        .bearer_auth(&wrk_tok)
+        .json(&json!({ "result_note": "Đã hoàn thành báo cáo" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(sub_res.status(), 200);
+    assert_eq!(sub_res.json::<Value>().await.unwrap()["status"], "submitted");
+}
+
+async fn setup_submitted_research_task(h: &TestHarness, idem: &str) -> (String, String, String, String, Vec<u8>, String) {
+    let (_mgr_id, mgr_tok) = h
+        .owner_create_agent("QL-QuanLy", "manager", &[], 1, 2)
+        .await;
+    let (wrk_id, wrk_tok) = h
+        .owner_create_agent("NV-01-Research", "worker", &["research"], 1, 2)
+        .await;
+    h.owner_delegate(&wrk_id, &["research"], 1, None).await;
+
+    let task: Value = h
+        .manager_create_research(&mgr_tok, &wrk_id, "Nội dung nghiên cứu", idem)
+        .await
+        .json()
+        .await
+        .unwrap();
+    let tid = task["task_id"].as_str().unwrap().to_string();
+
+    h.http
+        .post(format!("{}/tasks/{tid}/claim", h.base_url))
+        .bearer_auth(&wrk_tok)
+        .send()
+        .await
+        .unwrap();
+
+    let bytes = b"# Report body".to_vec();
+    let sha = sha256_hex(&bytes);
+    let sess: Value = h
+        .http
+        .post(format!("{}/tasks/{tid}/upload-session", h.base_url))
+        .bearer_auth(&wrk_tok)
+        .json(&json!({
+            "slot": "report",
+            "filename": "report.md",
+            "content_type": "text/markdown",
+            "size": bytes.len()
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let file_id = sess["file_id"].as_str().unwrap().to_string();
+    let upload_uri = sess["upload_uri"].as_str().unwrap().to_string();
+    h.http.put(&upload_uri).body(bytes.clone()).send().await.unwrap();
+    h.http
+        .post(format!("{}/tasks/{tid}/files/confirm", h.base_url))
+        .bearer_auth(&wrk_tok)
+        .json(&json!({ "file_id": file_id, "sha256": sha, "size": bytes.len() }))
+        .send()
+        .await
+        .unwrap();
+    h.http
+        .post(format!("{}/tasks/{tid}/submit", h.base_url))
+        .bearer_auth(&wrk_tok)
+        .json(&json!({ "result_note": "Done" }))
+        .send()
+        .await
+        .unwrap();
+
+    (mgr_tok, wrk_tok, tid, file_id, bytes, sha)
+}
+
+#[tokio::test]
+async fn test_09_manager_review_revision_and_limit() {
+    let h = spawn_harness(1800).await;
+    let (mgr_tok, wrk_tok, tid, _, _, _) = setup_submitted_research_task(&h, "k9").await;
+
+    // Revision 1 & 2 succeed; 3rd exceeds max_revisions (2) -> 409
+    for rev in 1..=2 {
+        let r_rev = h
+            .http
+            .post(format!("{}/tasks/{tid}/review", h.base_url))
+            .bearer_auth(&mgr_tok)
+            .json(&json!({ "decision": "revision", "note": format!("Cần bổ sung mục {rev}") }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r_rev.status(), 200);
+        assert_eq!(r_rev.json::<Value>().await.unwrap()["status"], "revision");
+
+        // Worker reclaims & resubmits
+        assert_eq!(
+            h.http
+                .post(format!("{}/tasks/{tid}/claim", h.base_url))
+                .bearer_auth(&wrk_tok)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        assert_eq!(
+            h.http
+                .post(format!("{}/tasks/{tid}/submit", h.base_url))
+                .bearer_auth(&wrk_tok)
+                .json(&json!({ "result_note": format!("Nộp lại lần {rev}") }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+    }
+
+    let r_rev3 = h
+        .http
+        .post(format!("{}/tasks/{tid}/review", h.base_url))
+        .bearer_auth(&mgr_tok)
+        .json(&json!({ "decision": "revision", "note": "Lần 3" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_rev3.status(), 409);
+    assert_eq!(r_rev3.json::<Value>().await.unwrap()["error"], "revision_limit");
+}
+
+#[tokio::test]
+async fn test_10_manager_review_accepted_finalized() {
+    let h = spawn_harness(1800).await;
+    let (mgr_tok, wrk_tok, tid, _, _, _) = setup_submitted_research_task(&h, "k10").await;
+
+    let acc = h
+        .http
+        .post(format!("{}/tasks/{tid}/review", h.base_url))
+        .bearer_auth(&mgr_tok)
+        .json(&json!({ "decision": "accepted" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(acc.status(), 200);
+    assert_eq!(acc.json::<Value>().await.unwrap()["status"], "done");
+
+    // Any subsequent action -> 409 already_finalized
+    let r_claim = h
+        .http
+        .post(format!("{}/tasks/{tid}/claim", h.base_url))
+        .bearer_auth(&wrk_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_claim.status(), 409);
+    assert_eq!(r_claim.json::<Value>().await.unwrap()["error"], "already_finalized");
+
+    let r_sub = h
+        .http
+        .post(format!("{}/tasks/{tid}/submit", h.base_url))
+        .bearer_auth(&wrk_tok)
+        .json(&json!({ "result_note": "late" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_sub.status(), 409);
+    assert_eq!(r_sub.json::<Value>().await.unwrap()["error"], "already_finalized");
+}
+
+#[tokio::test]
+async fn test_11_restart_persistence_and_download_sha256() {
+    let h = spawn_harness(1800).await;
+    let (mgr_tok, wrk_tok, tid, file_id, orig_bytes, orig_sha) =
+        setup_submitted_research_task(&h, "k11").await;
+
+    // Simulate BE restart by reopening SQLite from same path and spinning up a new router
+    let reopened_db = Db::open(h.db_path.to_str().unwrap()).unwrap();
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let base2 = format!("http://{addr2}");
+    let state2 = build_app_state(h.state.config.clone(), reopened_db, Some(h.mock_drive.clone()));
+    let router2 = build_router(state2);
+    tokio::spawn(async move {
+        axum::serve(listener2, router2).await.unwrap();
+    });
+
+    let detail: Value = h
+        .http
+        .get(format!("{base2}/tasks/{tid}"))
+        .bearer_auth(&mgr_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(detail["task_id"], tid);
+    assert_eq!(detail["files"].as_array().unwrap().len(), 1);
+    assert!(!detail["events"].as_array().unwrap().is_empty());
+
+    let dl = h
+        .http
+        .get(format!("{base2}/tasks/{tid}/files/{file_id}/download"))
+        .bearer_auth(&wrk_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dl.status(), 200);
+    let dl_bytes = dl.bytes().await.unwrap().to_vec();
+    assert_eq!(dl_bytes, orig_bytes);
+    assert_eq!(sha256_hex(&dl_bytes), orig_sha);
+}
+
+#[tokio::test]
+async fn test_12_drive_privacy_and_download_access_control() {
+    let h = spawn_harness(1800).await;
+    let (_mgr_tok, _wrk_tok, tid, file_id, _, _) = setup_submitted_research_task(&h, "k12").await;
+
+    // Create Agent B who has NO ownership of this task
+    let (_wrk_b, tok_b) = h
+        .owner_create_agent("NV-02-Other", "worker", &["research"], 1, 2)
+        .await;
+
+    // Check Mock Drive folder tree & strict privacy (no folder/file is public)
+    let folders = h.mock_drive.list_all_folders();
+    assert!(folders.iter().all(|f| !f.is_public));
+    assert!(folders.iter().any(|f| f.name.starts_with(&format!("{tid} — ")) && f.name.ends_with(" — NV-01-Research")));
+
+    // Agent B trying to download Agent A's file -> 404
+    let r_b = h
+        .http
+        .get(format!("{}/tasks/{tid}/files/{file_id}/download", h.base_url))
+        .bearer_auth(&tok_b)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_b.status(), 404);
+
+    // No token -> 401
+    let r_no = h
+        .http
+        .get(format!("{}/tasks/{tid}/files/{file_id}/download", h.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_no.status(), 401);
+}
+
+#[tokio::test]
+async fn test_13_idempotency_same_and_conflict() {
+    let h = spawn_harness(1800).await;
+    let (_mgr_id, mgr_tok) = h
+        .owner_create_agent("QL-QuanLy", "manager", &[], 1, 2)
+        .await;
+    let (wrk_id, _) = h
+        .owner_create_agent("NV-01-Research", "worker", &["research"], 1, 2)
+        .await;
+    h.owner_delegate(&wrk_id, &["research"], 1, None).await;
+
+    let r1 = h
+        .manager_create_research(&mgr_tok, &wrk_id, "Câu hỏi A", "idem-13")
+        .await;
+    assert_eq!(r1.status(), 201);
+    let t1: Value = r1.json().await.unwrap();
+
+    // Same key + same payload -> 200 returning exact same task_id
+    let r2 = h
+        .manager_create_research(&mgr_tok, &wrk_id, "Câu hỏi A", "idem-13")
+        .await;
+    assert_eq!(r2.status(), 200);
+    let t2: Value = r2.json().await.unwrap();
+    assert_eq!(t1["task_id"], t2["task_id"]);
+
+    // Same key + different payload -> 409 idempotency_conflict
+    let r3 = h
+        .manager_create_research(&mgr_tok, &wrk_id, "Câu hỏi B khác", "idem-13")
+        .await;
+    assert_eq!(r3.status(), 409);
+    assert_eq!(r3.json::<Value>().await.unwrap()["error"], "idempotency_conflict");
+}
+
+#[tokio::test]
+async fn test_14_dedupe_possible_duplicate_warning() {
+    let h = spawn_harness(1800).await;
+    let (_mgr_id, mgr_tok) = h
+        .owner_create_agent("QL-QuanLy", "manager", &[], 1, 2)
+        .await;
+    let (wrk_id, _) = h
+        .owner_create_agent("NV-01-Research", "worker", &["research"], 1, 2)
+        .await;
+    h.owner_delegate(&wrk_id, &["research"], 1, None).await;
+
+    let t1: Value = h
+        .manager_create_research(&mgr_tok, &wrk_id, "Nội dung y hệt", "idem-14-a")
+        .await
+        .json()
+        .await
+        .unwrap();
+    let t2: Value = h
+        .manager_create_research(&mgr_tok, &wrk_id, "Nội dung y hệt", "idem-14-b")
+        .await
+        .json()
+        .await
+        .unwrap();
+
+    assert_ne!(t1["task_id"], t2["task_id"]);
+    assert_eq!(t2["possible_duplicate_of"], t1["task_id"]);
+}
+
+#[tokio::test]
+async fn test_15_lease_expiry_recovery() {
+    let h = spawn_harness(1).await; // 1-second lease for test
+    let (_mgr_id, mgr_tok) = h
+        .owner_create_agent("QL-QuanLy", "manager", &[], 1, 2)
+        .await;
+    let (wrk_id, wrk_tok) = h
+        .owner_create_agent("NV-01-Research", "worker", &["research"], 1, 2)
+        .await;
+    h.owner_delegate(&wrk_id, &["research"], 1, None).await;
+
+    let t: Value = h
+        .manager_create_research(&mgr_tok, &wrk_id, "Test lease", "idem-15")
+        .await
+        .json()
+        .await
+        .unwrap();
+    let tid = t["task_id"].as_str().unwrap();
+
+    let c = h
+        .http
+        .post(format!("{}/tasks/{tid}/claim", h.base_url))
+        .bearer_auth(&wrk_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(c.status(), 200);
+
+    tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+    let recovered = h.state.db.recover_expired_leases(2).unwrap();
+    assert_eq!(recovered, 1);
+
+    let detail: Value = h
+        .http
+        .get(format!("{}/tasks/{tid}", h.base_url))
+        .bearer_auth(&mgr_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(detail["status"], "pending");
+    assert!(detail["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|ev| ev["event"] == "lease_expired"));
+}
+
+#[tokio::test]
+async fn test_16_pause_worker_blocks_create_and_claim() {
+    let h = spawn_harness(1800).await;
+    let (_mgr_id, mgr_tok) = h
+        .owner_create_agent("QL-QuanLy", "manager", &[], 1, 2)
+        .await;
+    let (wrk_id, wrk_tok) = h
+        .owner_create_agent("NV-01-Research", "worker", &["research"], 1, 2)
+        .await;
+    h.owner_delegate(&wrk_id, &["research"], 1, None).await;
+
+    // Create 1 task before pause so we can also test claim block
+    let t1: Value = h
+        .manager_create_research(&mgr_tok, &wrk_id, "Trước khi pause", "idem-16a")
+        .await
+        .json()
+        .await
+        .unwrap();
+    let tid1 = t1["task_id"].as_str().unwrap();
+
+    // Pause worker
+    let p = h
+        .http
+        .post(format!("{}/admin/api/agents/{wrk_id}/pause", h.base_url))
+        .header(reqwest::header::COOKIE, &h.owner_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(p.status(), 200);
+
+    // Manager creating new task for paused worker -> 422 agent_paused
+    let r_create = h
+        .manager_create_research(&mgr_tok, &wrk_id, "Sau khi pause", "idem-16b")
+        .await;
+    assert_eq!(r_create.status(), 422);
+    assert_eq!(r_create.json::<Value>().await.unwrap()["error"], "agent_paused");
+
+    // Paused worker claiming pending task -> 403
+    let r_claim = h
+        .http
+        .post(format!("{}/tasks/{tid1}/claim", h.base_url))
+        .bearer_auth(&wrk_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_claim.status(), 403);
+}
+
+#[tokio::test]
+async fn test_17_revoke_and_rotate_token() {
+    let h = spawn_harness(1800).await;
+    let (wrk_id, old_tok) = h
+        .owner_create_agent("NV-01-Research", "worker", &["research"], 1, 2)
+        .await;
+
+    // Revoke -> old token fails immediately with 401
+    let r_rev = h
+        .http
+        .post(format!("{}/admin/api/agents/{wrk_id}/revoke", h.base_url))
+        .header(reqwest::header::COOKIE, &h.owner_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_rev.status(), 200);
+
+    let r_old = h
+        .http
+        .get(format!("{}/agents/me", h.base_url))
+        .bearer_auth(&old_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_old.status(), 401);
+
+    // Re-issue token -> new token works, old token still 401
+    let r_rot = h
+        .http
+        .post(format!("{}/admin/api/agents/{wrk_id}/rotate-token", h.base_url))
+        .header(reqwest::header::COOKIE, &h.owner_cookie)
+        .json(&json!({ "reactivate": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_rot.status(), 200);
+    let new_tok = r_rot.json::<Value>().await.unwrap()["token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let r_new = h
+        .http
+        .get(format!("{}/agents/me", h.base_url))
+        .bearer_auth(&new_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_new.status(), 200);
+}
+
+#[tokio::test]
+async fn test_18_global_stop_blocks_and_resumes() {
+    let h = spawn_harness(1800).await;
+    let (_mgr_id, mgr_tok) = h
+        .owner_create_agent("QL-QuanLy", "manager", &[], 1, 2)
+        .await;
+    let (wrk_id, wrk_tok) = h
+        .owner_create_agent("NV-01-Research", "worker", &["research"], 1, 2)
+        .await;
+    h.owner_delegate(&wrk_id, &["research"], 1, None).await;
+
+    let t1: Value = h
+        .manager_create_research(&mgr_tok, &wrk_id, "Trước global stop", "idem-18a")
+        .await
+        .json()
+        .await
+        .unwrap();
+    let tid1 = t1["task_id"].as_str().unwrap();
+
+    // Enable Global Stop -> create & claim return 423, poll still works and reports global_stop=true
+    h.http
+        .post(format!("{}/admin/api/global-stop", h.base_url))
+        .header(reqwest::header::COOKIE, &h.owner_cookie)
+        .json(&json!({ "enabled": true, "reason": "Kiểm tra hệ thống" }))
+        .send()
+        .await
+        .unwrap();
+
+    let r_create = h
+        .manager_create_research(&mgr_tok, &wrk_id, "Trong global stop", "idem-18b")
+        .await;
+    assert_eq!(r_create.status(), 423);
+
+    let r_claim = h
+        .http
+        .post(format!("{}/tasks/{tid1}/claim", h.base_url))
+        .bearer_auth(&wrk_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_claim.status(), 423);
+
+    let v: Value = h
+        .http
+        .get(format!("{}/inbox/version", h.base_url))
+        .bearer_auth(&wrk_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(v["global_stop"], true);
+
+    // Disable Global Stop -> works again
+    h.http
+        .post(format!("{}/admin/api/global-stop", h.base_url))
+        .header(reqwest::header::COOKIE, &h.owner_cookie)
+        .json(&json!({ "enabled": false }))
+        .send()
+        .await
+        .unwrap();
+
+    let r_claim_ok = h
+        .http
+        .post(format!("{}/tasks/{tid1}/claim", h.base_url))
+        .bearer_auth(&wrk_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_claim_ok.status(), 200);
+}

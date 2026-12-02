@@ -1,0 +1,807 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MuseBridge v2.2 — Kênh Quản Trị Owner</title>
+  <style>
+    :root {
+      --bg: #0b0c0f;
+      --panel: #13151b;
+      --panel2: #191c24;
+      --border: #262a36;
+      --text: #f3f4f6;
+      --muted: #9ca3af;
+      --green: #10b981;
+      --amber: #f59e0b;
+      --red: #ef4444;
+      --blue: #3b82f6;
+      --white: #ffffff;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      font-size: 13px;
+      line-height: 1.5;
+    }
+    a { color: #93c5fd; text-decoration: none; }
+    code, .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; }
+    .hidden { display: none !important; }
+    .btn {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 7px 12px; border-radius: 8px; border: 1px solid var(--border);
+      background: var(--panel2); color: var(--text); font-size: 12px; font-weight: 600;
+      cursor: pointer; transition: 0.15s;
+    }
+    .btn:hover { background: #222632; border-color: #3a4052; }
+    .btn-primary { background: var(--white); color: #09090b; border-color: var(--white); }
+    .btn-primary:hover { background: #e5e7eb; }
+    .btn-danger { background: rgba(239, 68, 68, 0.16); color: #fca5a5; border-color: rgba(239, 68, 68, 0.45); }
+    .btn-danger.active { background: var(--red); color: #fff; border-color: var(--red); }
+    .btn-success { background: rgba(16, 185, 129, 0.16); color: #6ee7b7; border-color: rgba(16, 185, 129, 0.45); }
+    .btn-sm { padding: 4px 9px; font-size: 11px; border-radius: 6px; }
+    input, select, textarea {
+      background: #0e1015; color: var(--text); border: 1px solid var(--border);
+      border-radius: 8px; padding: 7px 10px; font-size: 12px; outline: none;
+    }
+    input:focus, select:focus, textarea:focus { border-color: #6b7280; }
+    .card {
+      background: var(--panel); border: 1px solid var(--border);
+      border-radius: 12px; padding: 14px;
+    }
+    .badge {
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700;
+      border: 1px solid transparent;
+    }
+    .b-green { background: rgba(16,185,129,0.14); color: #6ee7b7; border-color: rgba(16,185,129,0.3); }
+    .b-yellow { background: rgba(245,158,11,0.14); color: #fcd34d; border-color: rgba(245,158,11,0.3); }
+    .b-red { background: rgba(239,68,68,0.14); color: #fca5a5; border-color: rgba(239,68,68,0.3); }
+    .b-blue { background: rgba(59,130,246,0.14); color: #93c5fd; border-color: rgba(59,130,246,0.3); }
+    .b-gray { background: #1f232e; color: #9ca3af; border-color: #303647; }
+
+    /* Login */
+    #loginView {
+      min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 20px;
+    }
+    .login-box { width: 100%; max-width: 380px; }
+
+    /* App Layout */
+    header {
+      position: sticky; top: 0; z-index: 20;
+      background: rgba(11, 12, 15, 0.92); backdrop-filter: blur(8px);
+      border-bottom: 1px solid var(--border);
+      padding: 10px 20px; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; }
+    .logo {
+      width: 30px; height: 30px; border-radius: 8px; background: #fff; color: #000;
+      display: flex; align-items: center; justify-content: center; font-weight: 900; font-size: 15px;
+    }
+    .tabs { display: flex; gap: 6px; }
+    .tab-btn {
+      padding: 6px 12px; border-radius: 8px; border: 1px solid transparent;
+      background: transparent; color: var(--muted); font-size: 12px; font-weight: 700; cursor: pointer;
+    }
+    .tab-btn.active { background: var(--panel2); color: var(--text); border-color: var(--border); }
+    main { max-width: 1360px; margin: 0 auto; padding: 18px 20px 60px; display: flex; flex-direction: column; gap: 16px; }
+
+    .grid-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 10px; }
+    .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+    @media (max-width: 960px) { .grid-2 { grid-template-columns: 1fr; } }
+
+    table { width: 100%; border-collapse: collapse; }
+    th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { font-size: 11px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; font-weight: 700; }
+    tr:hover td { background: rgba(255,255,255,0.02); }
+
+    /* Modal */
+    .modal-backdrop {
+      position: fixed; inset: 0; background: rgba(0,0,0,0.72); z-index: 50;
+      display: flex; align-items: center; justify-content: center; padding: 16px;
+    }
+    .modal {
+      width: 100%; max-width: 780px; max-height: 90vh; overflow-y: auto;
+      background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 18px;
+    }
+    pre {
+      background: #090a0d; border: 1px solid var(--border); border-radius: 8px;
+      padding: 10px; overflow-x: auto; font-size: 11.5px; color: #d1d5db; margin: 6px 0;
+    }
+    .toast {
+      position: fixed; bottom: 16px; right: 16px; z-index: 60;
+      padding: 10px 14px; border-radius: 10px; border: 1px solid var(--border);
+      background: #1f2430; color: #fff; font-size: 12px; font-weight: 600;
+    }
+  </style>
+</head>
+<body>
+  <!-- LOGIN -->
+  <div id="loginView">
+    <div class="card login-box">
+      <div class="brand" style="margin-bottom: 14px;">
+        <div class="logo">M2</div>
+        <div>
+          <div style="font-weight:800;font-size:15px;">MuseBridge v2.2</div>
+          <div style="color:var(--muted);font-size:11px;">Kênh quản trị riêng của Owner</div>
+        </div>
+      </div>
+      <form id="loginForm" style="display:flex;flex-direction:column;gap:10px;">
+        <label style="font-size:12px;font-weight:600;">Mật khẩu Owner</label>
+        <input id="loginPassword" type="password" placeholder="Nhập OWNER_PASSWORD..." required />
+        <button type="submit" class="btn btn-primary" style="justify-content:center;">Đăng nhập</button>
+        <div id="loginErr" style="color:#fca5a5;font-size:11px;"></div>
+      </form>
+    </div>
+  </div>
+
+  <!-- MAIN APP -->
+  <div id="appView" class="hidden">
+    <header>
+      <div style="display:flex;align-items:center;gap:16px;flex-wrap:wrap;">
+        <div class="brand">
+          <div class="logo">M2</div>
+          <div>
+            <div style="font-weight:800;font-size:14px;">MuseBridge v2.2 <span class="badge b-gray">Owner</span></div>
+            <div id="driveStatusLine" style="font-size:11px;color:var(--muted);">Đang kiểm tra Google Drive...</div>
+          </div>
+        </div>
+        <div class="tabs">
+          <button class="tab-btn active" data-tab="monitor" onclick="switchTab('monitor')">Live Monitor &amp; Logs</button>
+          <button class="tab-btn" data-tab="agents" onclick="switchTab('agents')">Agents &amp; Delegations</button>
+        </div>
+      </div>
+
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <a id="btnOAuth" href="/admin/oauth/google/start" class="btn btn-sm">Kết nối Google Drive OAuth</a>
+        <label style="display:flex;align-items:center;gap:5px;font-size:11px;color:var(--muted);cursor:pointer;">
+          <input type="checkbox" id="autoRefreshChk" checked /> Tự làm mới (5s)
+        </label>
+        <button id="btnGlobalStop" class="btn btn-danger" onclick="toggleGlobalStop()">Global Stop: TẮT</button>
+        <button class="btn btn-sm" onclick="refreshAll()">Làm mới</button>
+        <button class="btn btn-sm" onclick="doLogout()">Thoát</button>
+      </div>
+    </header>
+
+    <main>
+      <!-- TAB 1: MONITOR & LOGS -->
+      <section id="tabMonitor" style="display:flex;flex-direction:column;gap:16px;">
+        <!-- Agent Heartbeats -->
+        <div class="card">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+            <div style="font-weight:800;font-size:13px;">Nhân sự &amp; Heartbeat</div>
+            <span style="font-size:11px;color:var(--muted);">Mỗi tài khoản có tên duy nhất, token riêng và delegation có hạn</span>
+          </div>
+          <div id="heartbeatGrid" class="grid-cards"></div>
+        </div>
+
+        <!-- Tasks Realtime -->
+        <div class="card">
+          <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px;">
+            <div style="font-weight:800;font-size:13px;">Danh sách Tasks &amp; Tiến độ</div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+              <select id="filterStatus" onchange="loadTasks()">
+                <option value="">Tất cả trạng thái</option>
+                <option value="pending">pending</option>
+                <option value="claimed">claimed</option>
+                <option value="in_progress">in_progress</option>
+                <option value="needs_approval">needs_approval (Chờ duyệt)</option>
+                <option value="submitted">submitted</option>
+                <option value="revision">revision</option>
+                <option value="done">done</option>
+                <option value="rejected_forbidden">rejected_forbidden</option>
+                <option value="failed">failed</option>
+                <option value="cancelled">cancelled</option>
+                <option value="expired">expired</option>
+              </select>
+              <input id="filterWorkerName" placeholder="Lọc theo tên nhân viên (NV-01...)" oninput="loadTasks()" style="width:200px;" />
+              <select id="filterTemplate" onchange="loadTasks()">
+                <option value="">Tất cả template</option>
+                <option value="video_remake">video_remake</option>
+                <option value="video_edit_ffmpeg">video_edit_ffmpeg</option>
+                <option value="research">research</option>
+              </select>
+            </div>
+          </div>
+          <div style="overflow-x:auto;">
+            <table>
+              <thead>
+                <tr>
+                  <th>Task ID / Tiêu đề</th>
+                  <th>Template</th>
+                  <th>Nhân viên được giao</th>
+                  <th>Rủi ro</th>
+                  <th>Trạng thái</th>
+                  <th>Cập nhật</th>
+                  <th>Thao tác</th>
+                </tr>
+              </thead>
+              <tbody id="tasksBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Audit Log -->
+        <div class="card">
+          <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;margin-bottom:10px;">
+            <div style="font-weight:800;font-size:13px;">Audit Log hệ thống (Append-only)</div>
+            <div style="display:flex;gap:8px;">
+              <input id="filterAuditActor" placeholder="Lọc actor (owner / agt_...)" oninput="loadAuditLogs()" style="width:180px;" />
+              <input id="filterAuditAction" placeholder="Lọc action..." oninput="loadAuditLogs()" style="width:180px;" />
+            </div>
+          </div>
+          <div style="overflow-x:auto;max-height:360px;overflow-y:auto;">
+            <table>
+              <thead>
+                <tr>
+                  <th>Thời gian</th>
+                  <th>Actor</th>
+                  <th>Hành động</th>
+                  <th>Target</th>
+                  <th>Chi tiết</th>
+                </tr>
+              </thead>
+              <tbody id="auditBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: AGENTS & DELEGATIONS -->
+      <section id="tabAgents" class="hidden" style="display:flex;flex-direction:column;gap:16px;">
+        <div class="grid-2">
+          <!-- Create Agent -->
+          <form id="createAgentForm" class="card" style="display:flex;flex-direction:column;gap:10px;">
+            <div style="font-weight:800;font-size:13px;">Tạo tài khoản Agent mới (Token cấp 1 lần)</div>
+            <div>
+              <label style="font-size:11px;color:var(--muted);display:block;margin-bottom:4px;">Tên hiển thị duy nhất * (gợi ý: QL-QuanLy hoặc NV-01-Video)</label>
+              <input id="agName" required maxlength="40" placeholder="NV-01-Video" style="width:100%;" />
+            </div>
+            <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:8px;">
+              <div>
+                <label style="font-size:11px;color:var(--muted);display:block;margin-bottom:4px;">Vai trò</label>
+                <select id="agRole" style="width:100%;">
+                  <option value="worker">worker (Nhân viên)</option>
+                  <option value="manager">manager (Quản lý)</option>
+                </select>
+              </div>
+              <div>
+                <label style="font-size:11px;color:var(--muted);display:block;margin-bottom:4px;">Trust level</label>
+                <select id="agTrust" style="width:100%;">
+                  <option value="0">0 (Thử việc - hỏi Owner)</option>
+                  <option value="1">1 (Tự làm việc XANH)</option>
+                </select>
+              </div>
+              <div>
+                <label style="font-size:11px;color:var(--muted);display:block;margin-bottom:4px;">Max song song</label>
+                <input id="agConc" type="number" min="1" max="20" value="2" style="width:100%;" />
+              </div>
+            </div>
+            <div>
+              <label style="font-size:11px;color:var(--muted);display:block;margin-bottom:4px;">Capabilities (mẫu việc đảm nhận)</label>
+              <div style="display:flex;gap:12px;flex-wrap:wrap;">
+                <label><input type="checkbox" name="agCap" value="video_remake" checked /> video_remake</label>
+                <label><input type="checkbox" name="agCap" value="video_edit_ffmpeg" checked /> video_edit_ffmpeg</label>
+                <label><input type="checkbox" name="agCap" value="research" checked /> research</label>
+              </div>
+            </div>
+            <button type="submit" class="btn btn-primary" style="align-self:flex-start;">Tạo Agent &amp; Sinh Token</button>
+          </form>
+
+          <!-- Create Delegation -->
+          <form id="createDelegationForm" class="card" style="display:flex;flex-direction:column;gap:10px;">
+            <div style="font-weight:800;font-size:13px;">Cấp Delegation (Ủy quyền có thời hạn)</div>
+            <div>
+              <label style="font-size:11px;color:var(--muted);display:block;margin-bottom:4px;">Chọn Worker</label>
+              <select id="dlgAgentId" required style="width:100%;"></select>
+            </div>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+              <div>
+                <label style="font-size:11px;color:var(--muted);display:block;margin-bottom:4px;">Trust level</label>
+                <select id="dlgTrust" style="width:100%;">
+                  <option value="1">1 (Tự làm việc XANH)</option>
+                  <option value="0">0 (Hỏi Owner mọi việc)</option>
+                </select>
+              </div>
+              <div>
+                <label style="font-size:11px;color:var(--muted);display:block;margin-bottom:4px;">Hạn dùng (1–30 ngày)</label>
+                <input id="dlgDays" type="number" min="1" max="30" value="7" style="width:100%;" />
+              </div>
+            </div>
+            <div>
+              <label style="font-size:11px;color:var(--muted);display:block;margin-bottom:4px;">Mẫu việc được phép</label>
+              <div style="display:flex;gap:12px;flex-wrap:wrap;">
+                <label><input type="checkbox" name="dlgTpl" value="video_remake" checked /> video_remake</label>
+                <label><input type="checkbox" name="dlgTpl" value="video_edit_ffmpeg" checked /> video_edit_ffmpeg</label>
+                <label><input type="checkbox" name="dlgTpl" value="research" checked /> research</label>
+              </div>
+            </div>
+            <div>
+              <label style="font-size:11px;color:var(--muted);display:block;margin-bottom:4px;">Ghi chú xác nhận (trong chat của Worker)</label>
+              <input id="dlgNote" placeholder="Owner xác nhận trong chat ngày..." style="width:100%;" />
+            </div>
+            <button type="submit" class="btn btn-primary" style="align-self:flex-start;">Cấp Delegation</button>
+          </form>
+        </div>
+
+        <!-- Agents Table -->
+        <div class="card">
+          <div style="font-weight:800;font-size:13px;margin-bottom:10px;">Danh sách Agents</div>
+          <div style="overflow-x:auto;">
+            <table>
+              <thead>
+                <tr>
+                  <th>Tên &amp; ID</th>
+                  <th>Vai trò</th>
+                  <th>Trạng thái</th>
+                  <th>Capabilities &amp; Trust</th>
+                  <th>Token Hint</th>
+                  <th>Thao tác Owner</th>
+                </tr>
+              </thead>
+              <tbody id="agentsBody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <!-- Delegations Table -->
+        <div class="card">
+          <div style="font-weight:800;font-size:13px;margin-bottom:10px;">Danh sách Delegations</div>
+          <div style="overflow-x:auto;">
+            <table>
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Agent</th>
+                  <th>Templates</th>
+                  <th>Trust</th>
+                  <th>Hết hạn</th>
+                  <th>Trạng thái</th>
+                  <th>Thao tác</th>
+                </tr>
+              </thead>
+              <tbody id="delegationsBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- MODAL CONTAINER -->
+  <div id="modalBackdrop" class="modal-backdrop hidden" onclick="if(event.target===this) closeModal()">
+    <div id="modalContent" class="modal"></div>
+  </div>
+  <div id="toast" class="toast hidden"></div>
+
+  <script>
+    let currentTab = 'monitor';
+    let agentsCache = [];
+    let globalStopState = false;
+
+    function esc(s) {
+      return String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+    }
+
+    function showToast(msg, isErr = false) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.style.borderColor = isErr ? '#ef4444' : '#374151';
+      el.classList.remove('hidden');
+      setTimeout(() => el.classList.add('hidden'), 3800);
+    }
+
+    async function apiFetch(url, opts = {}) {
+      const res = await fetch(url, {
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) },
+        ...opts,
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        if (res.status === 401 && !url.includes('/login')) {
+          showLogin();
+        }
+        throw new Error(data.message || data.error || `HTTP ${res.status}`);
+      }
+      return data;
+    }
+
+    function showLogin() {
+      document.getElementById('loginView').classList.remove('hidden');
+      document.getElementById('appView').classList.add('hidden');
+    }
+    function showApp() {
+      document.getElementById('loginView').classList.add('hidden');
+      document.getElementById('appView').classList.remove('hidden');
+    }
+
+    function switchTab(tab) {
+      currentTab = tab;
+      document.querySelectorAll('.tab-btn').forEach(b => b.classList.toggle('active', b.dataset.tab === tab));
+      document.getElementById('tabMonitor').classList.toggle('hidden', tab !== 'monitor');
+      document.getElementById('tabAgents').classList.toggle('hidden', tab !== 'agents');
+      refreshAll();
+    }
+
+    document.getElementById('loginForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      document.getElementById('loginErr').textContent = '';
+      try {
+        await apiFetch('/admin/login', {
+          method: 'POST',
+          body: JSON.stringify({ password: document.getElementById('loginPassword').value }),
+        });
+        showApp();
+        refreshAll();
+      } catch (err) {
+        document.getElementById('loginErr').textContent = err.message;
+      }
+    });
+
+    async function doLogout() {
+      await fetch('/admin/logout', { method: 'POST', credentials: 'same-origin' });
+      showLogin();
+    }
+
+    async function loadOverview() {
+      const ov = await apiFetch('/admin/api/overview');
+      globalStopState = Boolean(ov.global_stop);
+      const gsBtn = document.getElementById('btnGlobalStop');
+      gsBtn.textContent = globalStopState ? 'Global Stop: ĐANG BẬT' : 'Global Stop: TẮT';
+      gsBtn.classList.toggle('active', globalStopState);
+
+      const drv = ov.drive || {};
+      const drvLine = document.getElementById('driveStatusLine');
+      const oauthBtn = document.getElementById('btnOAuth');
+      if (drv.backend === 'mock') {
+        drvLine.innerHTML = `<span class="badge b-blue">Mock Drive Test</span> ${esc(drv.email || '')}`;
+        oauthBtn.classList.add('hidden');
+      } else if (drv.connected) {
+        const usedGb = ((drv.quota_usage_bytes || 0) / 1e9).toFixed(2);
+        const limGb = drv.quota_limit_bytes ? (drv.quota_limit_bytes / 1e9).toFixed(2) + ' GB' : '?';
+        drvLine.innerHTML = `<span class="badge b-green">Drive OK</span> ${esc(drv.email || '')} · ${usedGb}/${limGb}`;
+        oauthBtn.textContent = 'Cấp lại Google Drive OAuth';
+      } else {
+        drvLine.innerHTML = `<span class="badge b-yellow">Chưa nối Drive</span> ${esc(drv.error || 'Bấm nút Kết nối Google Drive OAuth bên phải')}`;
+        oauthBtn.textContent = 'Kết nối Google Drive OAuth';
+      }
+    }
+
+    async function toggleGlobalStop() {
+      const next = !globalStopState;
+      const reason = next ? prompt('Lý do bật Global Stop (tuỳ chọn):', 'Owner tạm dừng khẩn cấp') : '';
+      if (next && reason === null) return;
+      await apiFetch('/admin/api/global-stop', {
+        method: 'POST',
+        body: JSON.stringify({ enabled: next, reason: reason || null }),
+      });
+      showToast(next ? 'Đã BẬT Global Stop!' : 'Đã TẮT Global Stop!');
+      refreshAll();
+    }
+
+    async function loadAgents() {
+      const data = await apiFetch('/admin/api/agents');
+      agentsCache = data.agents || [];
+
+      // Render Heartbeat cards on Tab 1
+      const hb = document.getElementById('heartbeatGrid');
+      hb.innerHTML = agentsCache.length === 0
+        ? '<div style="color:var(--muted);">Chưa có agent nào. Sang tab "Agents & Delegations" để tạo.</div>'
+        : agentsCache.map(a => {
+            const stCls = a.status === 'active' ? 'b-green' : a.status === 'paused' ? 'b-yellow' : 'b-red';
+            return `<div style="background:var(--panel2);border:1px solid var(--border);border-radius:10px;padding:10px;">
+              <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
+                <strong>${esc(a.display_name)}</strong>
+                <span class="badge ${stCls}">${esc(a.status)}</span>
+              </div>
+              <div class="mono" style="color:var(--muted);font-size:11px;margin-top:2px;">${esc(a.agent_id)} · ${esc(a.role)}</div>
+              <div style="font-size:11px;color:var(--muted);margin-top:6px;">
+                Trust: <strong>${a.trust_level}</strong> · Max: ${a.max_concurrent_tasks}<br/>
+                Heartbeat: ${a.last_heartbeat_at ? esc(a.last_heartbeat_at) : 'chưa có'}
+              </div>
+            </div>`;
+          }).join('');
+
+      // Populate Delegation Worker dropdown
+      const sel = document.getElementById('dlgAgentId');
+      const curVal = sel.value;
+      const workers = agentsCache.filter(a => a.role === 'worker' && a.status !== 'revoked');
+      sel.innerHTML = workers.map(w => `<option value="${esc(w.agent_id)}">${esc(w.display_name)} (${esc(w.agent_id)})</option>`).join('');
+      if (curVal) sel.value = curVal;
+
+      // Render Agents Table on Tab 2
+      document.getElementById('agentsBody').innerHTML = agentsCache.map(a => {
+        const stCls = a.status === 'active' ? 'b-green' : a.status === 'paused' ? 'b-yellow' : 'b-red';
+        return `<tr>
+          <td><strong>${esc(a.display_name)}</strong><div class="mono" style="color:var(--muted);font-size:11px;">${esc(a.agent_id)}</div></td>
+          <td><span class="badge b-blue">${esc(a.role)}</span></td>
+          <td><span class="badge ${stCls}">${esc(a.status)}</span></td>
+          <td><div class="mono">${esc((a.capabilities || []).join(', '))}</div><div style="font-size:11px;color:var(--muted);">Trust ${a.trust_level} · Max ${a.max_concurrent_tasks}</div></td>
+          <td class="mono">...${esc(a.token_hint)}</td>
+          <td style="display:flex;gap:5px;flex-wrap:wrap;">
+            <button class="btn btn-sm" onclick="renameAgent('${esc(a.agent_id)}','${esc(a.display_name)}')">Đổi tên</button>
+            ${a.status === 'active' ? `<button class="btn btn-sm" onclick="agentAction('${esc(a.agent_id)}','pause')">Pause</button>` : ''}
+            ${a.status === 'paused' ? `<button class="btn btn-sm btn-success" onclick="agentAction('${esc(a.agent_id)}','resume')">Resume</button>` : ''}
+            ${a.status !== 'revoked' ? `<button class="btn btn-sm btn-danger" onclick="agentAction('${esc(a.agent_id)}','revoke')">Revoke</button>` : ''}
+            <button class="btn btn-sm" onclick="rotateToken('${esc(a.agent_id)}')">Cấp lại Token</button>
+          </td>
+        </tr>`;
+      }).join('');
+    }
+
+    async function loadTasks() {
+      const params = new URLSearchParams();
+      const st = document.getElementById('filterStatus').value;
+      const wn = document.getElementById('filterWorkerName').value.trim();
+      const tp = document.getElementById('filterTemplate').value;
+      if (st) params.set('status', st);
+      if (wn) params.set('display_name', wn);
+      if (tp) params.set('template_id', tp);
+
+      const data = await apiFetch('/admin/api/tasks?' + params.toString());
+      const tasks = data.tasks || [];
+      document.getElementById('tasksBody').innerHTML = tasks.length === 0
+        ? '<tr><td colspan="7" style="color:var(--muted);text-align:center;">Chưa có task nào khớp bộ lọc.</td></tr>'
+        : tasks.map(t => {
+            const stCls = t.status === 'done' ? 'b-green' : (t.status === 'needs_approval' || t.status === 'revision') ? 'b-yellow' : (t.status === 'failed' || t.status === 'rejected_forbidden' || t.status === 'cancelled') ? 'b-red' : 'b-blue';
+            const rkCls = t.risk_tier === 'yellow' ? 'b-yellow' : 'b-green';
+            return `<tr>
+              <td>
+                <a href="#" onclick="openTaskDetail('${esc(t.task_id)}');return false;" style="font-weight:700;">${esc(t.title)}</a>
+                <div class="mono" style="color:var(--muted);font-size:11px;">${esc(t.task_id)} ${t.possible_duplicate_of ? '<span class="badge b-yellow">Trùng: '+esc(t.possible_duplicate_of)+'</span>' : ''}</div>
+              </td>
+              <td class="mono">${esc(t.template_id)}</td>
+              <td><strong>${esc(t.assigned_to_name)}</strong><div class="mono" style="color:var(--muted);font-size:11px;">${esc(t.assigned_to)}</div></td>
+              <td><span class="badge ${rkCls}">${esc(t.risk_tier)}</span></td>
+              <td><span class="badge ${stCls}">${esc(t.status)}</span></td>
+              <td class="mono" style="font-size:11px;color:var(--muted);">${esc(t.updated_at)}</td>
+              <td style="display:flex;gap:5px;flex-wrap:wrap;">
+                <button class="btn btn-sm" onclick="openTaskDetail('${esc(t.task_id)}')">Chi tiết</button>
+                ${t.status === 'needs_approval' ? `<button class="btn btn-sm btn-success" onclick="approveTask('${esc(t.task_id)}')">Duyệt</button>` : ''}
+                ${!['done','rejected_forbidden','failed','cancelled','expired'].includes(t.status) ? `<button class="btn btn-sm btn-danger" onclick="cancelTask('${esc(t.task_id)}')">Hủy</button>` : ''}
+              </td>
+            </tr>`;
+          }).join('');
+    }
+
+    async function loadAuditLogs() {
+      const params = new URLSearchParams();
+      const actor = document.getElementById('filterAuditActor').value.trim();
+      const action = document.getElementById('filterAuditAction').value.trim();
+      if (actor) params.set('actor', actor);
+      if (action) params.set('action', action);
+
+      const data = await apiFetch('/admin/api/audit-logs?' + params.toString());
+      document.getElementById('auditBody').innerHTML = (data.audit_logs || []).map(l => `
+        <tr>
+          <td class="mono" style="font-size:11px;color:var(--muted);">${esc(l.at)}</td>
+          <td class="mono">${esc(l.actor)}</td>
+          <td><span class="badge b-gray">${esc(l.action)}</span></td>
+          <td class="mono" style="font-size:11px;">${esc(l.target_id || '')}</td>
+          <td class="mono" style="font-size:11px;color:var(--muted);">${esc(JSON.stringify(l.detail))}</td>
+        </tr>
+      `).join('');
+    }
+
+    async function loadDelegations() {
+      const data = await apiFetch('/admin/api/delegations');
+      const mapName = Object.fromEntries(agentsCache.map(a => [a.agent_id, a.display_name]));
+      document.getElementById('delegationsBody').innerHTML = (data.delegations || []).map(d => {
+        const expired = new Date(d.expires_at) <= new Date();
+        const badge = d.revoked_at ? '<span class="badge b-red">revoked</span>' : expired ? '<span class="badge b-yellow">expired</span>' : '<span class="badge b-green">active</span>';
+        return `<tr>
+          <td class="mono" style="font-size:11px;">${esc(d.delegation_id)}</td>
+          <td><strong>${esc(mapName[d.agent_id] || '')}</strong><div class="mono" style="font-size:11px;color:var(--muted);">${esc(d.agent_id)}</div></td>
+          <td class="mono">${esc((d.template_ids || []).join(', '))}</td>
+          <td>${d.trust_level}</td>
+          <td class="mono" style="font-size:11px;">${esc(d.expires_at)}</td>
+          <td>${badge}</td>
+          <td>${!d.revoked_at ? `<button class="btn btn-sm btn-danger" onclick="revokeDelegation('${esc(d.delegation_id)}')">Thu hồi</button>` : ''}</td>
+        </tr>`;
+      }).join('');
+    }
+
+    async function openTaskDetail(taskId) {
+      const d = await apiFetch(`/admin/api/tasks/${encodeURIComponent(taskId)}`);
+      const eventsHtml = (d.events || []).map(ev => `
+        <div style="border-left:2px solid var(--border);padding-left:10px;margin-bottom:8px;">
+          <div><strong>${esc(ev.event)}</strong> — ${esc(ev.actor_name)} <span class="mono" style="color:var(--muted);">(${esc(ev.actor)})</span> · <span class="mono" style="color:var(--muted);">${esc(ev.at)}</span></div>
+          <div style="color:#d1d5db;">${esc(ev.note)}</div>
+          <div class="mono" style="font-size:10px;color:#6b7280;">hash: ${esc(ev.event_hash)}</div>
+        </div>
+      `).join('');
+
+      const filesHtml = (d.files || []).length === 0
+        ? '<div style="color:var(--muted);">Chưa có file nào được confirm.</div>'
+        : (d.files || []).map(f => `
+          <div style="padding:8px;border:1px solid var(--border);border-radius:8px;margin-bottom:6px;">
+            <div><span class="badge b-blue">${esc(f.slot)}</span> <strong>${esc(f.filename)}</strong> (${(f.size/1024).toFixed(1)} KB)</div>
+            <div class="mono" style="font-size:11px;color:var(--muted);">Drive: ${esc(f.drive_path)}</div>
+            <div class="mono" style="font-size:11px;color:var(--muted);">Nộp bởi: ${esc(f.uploaded_by_name)} (${esc(f.uploaded_by)}) · sha256: ${esc(f.sha256)}</div>
+          </div>
+        `).join('');
+
+      openModal(`
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;">
+          <h3 style="margin:0;">${esc(d.title)} <span class="badge b-blue">${esc(d.status)}</span></h3>
+          <button class="btn btn-sm" onclick="closeModal()">Đóng</button>
+        </div>
+        <div class="mono" style="color:var(--muted);margin-bottom:10px;">
+          ${esc(d.task_id)} · Template: ${esc(d.template_id)} · Nhân viên: ${esc(d.assigned_to_name)} (${esc(d.assigned_to)})<br/>
+          payload_hash: ${esc(d.payload_hash)}
+        </div>
+        <strong>Params:</strong>
+        <pre>${esc(JSON.stringify(d.params, null, 2))}</pre>
+        <strong>Files trên Drive:</strong>
+        <div style="margin:6px 0 12px;">${filesHtml}</div>
+        <strong>TaskEvent Timeline (hash-chained):</strong>
+        <div style="margin-top:8px;">${eventsHtml}</div>
+      `);
+    }
+
+    function openModal(html) {
+      document.getElementById('modalContent').innerHTML = html;
+      document.getElementById('modalBackdrop').classList.remove('hidden');
+    }
+    function closeModal() {
+      document.getElementById('modalBackdrop').classList.add('hidden');
+    }
+
+    function showTokenModal(displayName, token) {
+      openModal(`
+        <h3 style="margin-top:0;color:#fcd34d;">Token chỉ hiển thị 1 lần duy nhất!</h3>
+        <p>Hãy copy Bearer token của <strong>${esc(displayName)}</strong> và dán ngay vào <strong>Secure Vault</strong> của tài khoản Muse này:</p>
+        <pre id="onceTokenBox" style="font-size:13px;color:#6ee7b7;word-break:break-all;">${esc(token)}</pre>
+        <div style="display:flex;gap:8px;margin-top:12px;">
+          <button class="btn btn-primary" onclick="navigator.clipboard.writeText(document.getElementById('onceTokenBox').textContent);showToast('Đã copy token!')">Copy Token</button>
+          <button class="btn" onclick="closeModal()">Đã lưu xong, đóng</button>
+        </div>
+      `);
+    }
+
+    document.getElementById('createAgentForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      try {
+        const caps = [...document.querySelectorAll('input[name="agCap"]:checked')].map(c => c.value);
+        const res = await apiFetch('/admin/api/agents', {
+          method: 'POST',
+          body: JSON.stringify({
+            display_name: document.getElementById('agName').value,
+            role: document.getElementById('agRole').value,
+            trust_level: Number(document.getElementById('agTrust').value),
+            max_concurrent_tasks: Number(document.getElementById('agConc').value) || 2,
+            capabilities: caps,
+          }),
+        });
+        document.getElementById('agName').value = '';
+        showTokenModal(res.agent.display_name, res.token);
+        refreshAll();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+
+    document.getElementById('createDelegationForm').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      try {
+        const tpls = [...document.querySelectorAll('input[name="dlgTpl"]:checked')].map(c => c.value);
+        await apiFetch('/admin/api/delegations', {
+          method: 'POST',
+          body: JSON.stringify({
+            agent_id: document.getElementById('dlgAgentId').value,
+            template_ids: tpls,
+            trust_level: Number(document.getElementById('dlgTrust').value),
+            duration_days: Number(document.getElementById('dlgDays').value) || 7,
+            note: document.getElementById('dlgNote').value,
+          }),
+        });
+        showToast('Đã cấp Delegation thành công!');
+        refreshAll();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    });
+
+    async function agentAction(id, act) {
+      if (act === 'revoke' && !confirm('Chắc chắn thu hồi quyền (revoke) agent này? Token sẽ chết ngay lập tức!')) return;
+      try {
+        await apiFetch(`/admin/api/agents/${encodeURIComponent(id)}/${act}`, { method: 'POST', body: '{}' });
+        showToast(`Đã ${act} agent`);
+        refreshAll();
+      } catch (err) { showToast(err.message, true); }
+    }
+
+    async function renameAgent(id, oldName) {
+      const next = prompt('Nhập tên mới duy nhất (task cũ & thư mục Drive cũ giữ nguyên):', oldName);
+      if (!next || next.trim() === oldName) return;
+      try {
+        await apiFetch(`/admin/api/agents/${encodeURIComponent(id)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ display_name: next.trim() }),
+        });
+        showToast('Đã đổi tên agent');
+        refreshAll();
+      } catch (err) { showToast(err.message, true); }
+    }
+
+    async function rotateToken(id) {
+      if (!confirm('Cấp lại token mới? Token cũ sẽ bị vô hiệu hóa ngay!')) return;
+      try {
+        const res = await apiFetch(`/admin/api/agents/${encodeURIComponent(id)}/rotate-token`, {
+          method: 'POST',
+          body: JSON.stringify({ reactivate: true }),
+        });
+        showTokenModal(res.agent.display_name, res.token);
+        refreshAll();
+      } catch (err) { showToast(err.message, true); }
+    }
+
+    async function revokeDelegation(id) {
+      try {
+        await apiFetch(`/admin/api/delegations/${encodeURIComponent(id)}/revoke`, { method: 'POST', body: '{}' });
+        showToast('Đã thu hồi delegation');
+        refreshAll();
+      } catch (err) { showToast(err.message, true); }
+    }
+
+    async function approveTask(id) {
+      const note = prompt('Ghi chú duyệt của Owner (tuỳ chọn):', 'Owner đã kiểm tra và duyệt');
+      if (note === null) return;
+      try {
+        await apiFetch(`/admin/api/tasks/${encodeURIComponent(id)}/approve`, {
+          method: 'POST',
+          body: JSON.stringify({ note }),
+        });
+        showToast('Đã duyệt task!');
+        refreshAll();
+      } catch (err) { showToast(err.message, true); }
+    }
+
+    async function cancelTask(id) {
+      if (!confirm(`Hủy task ${id}?`)) return;
+      try {
+        await apiFetch(`/admin/api/tasks/${encodeURIComponent(id)}/cancel`, {
+          method: 'POST',
+          body: JSON.stringify({ note: 'Owner hủy từ dashboard' }),
+        });
+        showToast('Đã hủy task');
+        refreshAll();
+      } catch (err) { showToast(err.message, true); }
+    }
+
+    async function refreshAll() {
+      try {
+        await loadOverview();
+        await loadAgents();
+        if (currentTab === 'monitor') {
+          await Promise.all([loadTasks(), loadAuditLogs()]);
+        } else {
+          await loadDelegations();
+        }
+      } catch {
+        // handled by apiFetch
+      }
+    }
+
+    (async () => {
+      try {
+        await apiFetch('/admin/api/me');
+        showApp();
+        refreshAll();
+      } catch {
+        showLogin();
+      }
+    })();
+
+    setInterval(() => {
+      if (document.getElementById('autoRefreshChk').checked && !document.getElementById('appView').classList.contains('hidden')) {
+        refreshAll();
+      }
+    }, 5000);
+  </script>
+</body>
+</html>
