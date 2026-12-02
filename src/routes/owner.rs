@@ -1,5 +1,6 @@
 use crate::auth::{
-    create_owner_session_token, verify_owner_password, AuthOwner, OWNER_COOKIE_NAME,
+    create_owner_session_token, decrypt_token_for_owner, verify_owner_password, AuthOwner,
+    OWNER_COOKIE_NAME,
 };
 use crate::error::ApiError;
 use crate::models::{AgentRole, AgentStatus};
@@ -221,6 +222,7 @@ pub async fn create_agent(
         &payload.capabilities,
         payload.trust_level,
         payload.max_concurrent_tasks,
+        &state.config.session_secret,
         &auth.actor,
     )?;
 
@@ -229,7 +231,7 @@ pub async fn create_agent(
         Json(json!({
             "agent": agent,
             "token": raw_token,
-            "warning": "Token chỉ hiển thị 1 lần duy nhất — hãy dán ngay vào Secure Vault của tài khoản Muse này"
+            "warning": "Hãy copy và dán ngay vào Secure Vault của tài khoản Muse này (có thể bấm 'Xem Token' lại trên bảng Agents nếu cần)"
         })),
     ))
 }
@@ -291,13 +293,65 @@ pub async fn rotate_agent_token(
     payload: Option<Json<RotateTokenRequest>>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let reactivate = payload.map(|p| p.reactivate).unwrap_or(true);
-    let (agent, raw_token) = state
-        .db
-        .rotate_agent_token(&id, reactivate, &auth.actor)?;
+    let (agent, raw_token) = state.db.rotate_agent_token(
+        &id,
+        reactivate,
+        &state.config.session_secret,
+        &auth.actor,
+    )?;
     Ok(Json(json!({
         "agent": agent,
         "token": raw_token,
-        "warning": "Token mới chỉ hiển thị 1 lần duy nhất"
+        "warning": "Đã cấp token mới — hãy cập nhật vào Secure Vault của tài khoản Muse này"
+    })))
+}
+
+pub async fn get_agent_token(
+    State(state): State<Arc<AppState>>,
+    auth: AuthOwner,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let (agent, token_enc) = state
+        .db
+        .get_agent_token_enc(&id)?
+        .ok_or_else(|| ApiError::not_found("Không tìm thấy agent"))?;
+
+    if token_enc.trim().is_empty() {
+        return Err(ApiError::not_found(
+            "Agent này được tạo trước khi bật tính năng lưu token — hãy bấm 'Cấp lại Token' để tạo token mới có thể xem lại",
+        ));
+    }
+
+    let raw_token = decrypt_token_for_owner(&state.config.session_secret, &token_enc).ok_or_else(|| {
+        ApiError::bad_request(
+            "token_decrypt_failed",
+            "Không giải mã được token (SESSION_SECRET có thể đã thay đổi sau khi tạo agent — hãy bấm 'Cấp lại Token')",
+        )
+    })?;
+
+    let _ = state.db.append_audit(
+        &auth.actor,
+        "agent_token_viewed",
+        Some(&id),
+        json!({ "display_name": agent.display_name }),
+    );
+
+    Ok(Json(json!({
+        "agent_id": agent.agent_id,
+        "display_name": agent.display_name,
+        "token": raw_token,
+    })))
+}
+
+pub async fn delete_agent(
+    State(state): State<Arc<AppState>>,
+    auth: AuthOwner,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let agent = state.db.delete_agent(&id, &auth.actor)?;
+    Ok(Json(json!({
+        "deleted": true,
+        "agent": agent,
     })))
 }
 

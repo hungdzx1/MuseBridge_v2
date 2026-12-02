@@ -529,11 +529,13 @@
           <td><div class="mono">${esc((a.capabilities || []).join(', '))}</div><div style="font-size:11px;color:var(--muted);">Trust ${a.trust_level} · Max ${a.max_concurrent_tasks}</div></td>
           <td class="mono">...${esc(a.token_hint)}</td>
           <td style="display:flex;gap:5px;flex-wrap:wrap;">
+            <button class="btn btn-sm btn-success" onclick="viewToken('${esc(a.agent_id)}')">Xem Token</button>
             <button class="btn btn-sm" onclick="renameAgent('${esc(a.agent_id)}','${esc(a.display_name)}')">Đổi tên</button>
             ${a.status === 'active' ? `<button class="btn btn-sm" onclick="agentAction('${esc(a.agent_id)}','pause')">Pause</button>` : ''}
             ${a.status === 'paused' ? `<button class="btn btn-sm btn-success" onclick="agentAction('${esc(a.agent_id)}','resume')">Resume</button>` : ''}
             ${a.status !== 'revoked' ? `<button class="btn btn-sm btn-danger" onclick="agentAction('${esc(a.agent_id)}','revoke')">Revoke</button>` : ''}
             <button class="btn btn-sm" onclick="rotateToken('${esc(a.agent_id)}')">Cấp lại Token</button>
+            <button class="btn btn-sm btn-danger" onclick="deleteAgent('${esc(a.agent_id)}','${esc(a.display_name)}')">Xóa</button>
           </td>
         </tr>`;
       }).join('');
@@ -657,16 +659,36 @@
       document.getElementById('modalBackdrop').classList.add('hidden');
     }
 
-    function showTokenModal(displayName, token) {
+    function showTokenModal(displayName, token, isReview = false) {
       openModal(`
-        <h3 style="margin-top:0;color:#fcd34d;">Token chỉ hiển thị 1 lần duy nhất!</h3>
-        <p>Hãy copy Bearer token của <strong>${esc(displayName)}</strong> và dán ngay vào <strong>Secure Vault</strong> của tài khoản Muse này:</p>
+        <h3 style="margin-top:0;color:#fcd34d;">${isReview ? 'Bearer Token của nhân sự' : 'Đã tạo Bearer Token!'}</h3>
+        <p>Copy Bearer token của <strong>${esc(displayName)}</strong> và lưu vào <strong>Secure Vault</strong> theo đúng domain của server:</p>
         <pre id="onceTokenBox" style="font-size:13px;color:#6ee7b7;word-break:break-all;">${esc(token)}</pre>
         <div style="display:flex;gap:8px;margin-top:12px;">
           <button class="btn btn-primary" onclick="navigator.clipboard.writeText(document.getElementById('onceTokenBox').textContent);showToast('Đã copy token!')">Copy Token</button>
-          <button class="btn" onclick="closeModal()">Đã lưu xong, đóng</button>
+          <button class="btn" onclick="closeModal()">Đóng</button>
         </div>
       `);
+    }
+
+    async function viewToken(id) {
+      try {
+        const res = await apiFetch(`/admin/api/agents/${encodeURIComponent(id)}/token`);
+        showTokenModal(res.display_name, res.token, true);
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    }
+
+    async function deleteAgent(id, name) {
+      if (!confirm(`Xóa vĩnh viễn "${name}" (${id}) cùng toàn bộ delegation & task liên quan?`)) return;
+      try {
+        await apiFetch(`/admin/api/agents/${encodeURIComponent(id)}`, { method: 'DELETE' });
+        showToast(`Đã xóa nhân sự "${name}"`);
+        refreshAll();
+      } catch (err) {
+        showToast(err.message, true);
+      }
     }
 
     document.getElementById('createAgentForm').addEventListener('submit', async (e) => {

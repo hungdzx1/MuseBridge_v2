@@ -163,7 +163,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/admin/api/agents",
             get(routes::owner::list_agents).post(routes::owner::create_agent),
         )
-        .route("/admin/api/agents/{id}", patch(routes::owner::update_agent))
+        .route(
+            "/admin/api/agents/{id}",
+            patch(routes::owner::update_agent).delete(routes::owner::delete_agent),
+        )
+        .route(
+            "/admin/api/agents/{id}/token",
+            get(routes::owner::get_agent_token),
+        )
         .route(
             "/admin/api/agents/{id}/pause",
             post(routes::owner::pause_agent),

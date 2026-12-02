@@ -1414,3 +1414,86 @@ async fn test_19_media_generate_and_audio_generate_templates() {
         200
     );
 }
+
+#[tokio::test]
+async fn test_20_flexible_token_headers_view_token_and_delete_agent() {
+    use base64::{engine::general_purpose::STANDARD as B64, Engine};
+
+    let h = spawn_harness(1800).await;
+    let (wrk_id, wrk_tok) = h
+        .owner_create_agent("NV-Vault-Test", "worker", &["research"], 1, 2)
+        .await;
+
+    // 1. Various token header formats Muse / Secure Vault might send
+    let formats = [
+        ("Authorization", format!("Bearer {wrk_tok}")),
+        ("Authorization", format!("BEARER {wrk_tok}")),
+        ("Authorization", format!("Bearer Bearer {wrk_tok}")),
+        ("Authorization", format!("Bearer \"{wrk_tok}\"")),
+        ("Authorization", format!("Basic {}", B64.encode(format!("user:{wrk_tok}")))),
+        ("Authorization", format!("Basic {}", B64.encode(format!(":{wrk_tok}")))),
+        ("Authorization", wrk_tok.clone()),
+        ("X-API-Key", wrk_tok.clone()),
+    ];
+    for (hdr, val) in &formats {
+        let r = h
+            .http
+            .get(format!("{}/agents/me", h.base_url))
+            .header(*hdr, val)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200, "Header {hdr}: {val} should succeed");
+    }
+
+    // Wrong token must still fail 401
+    let r_bad = h
+        .http
+        .get(format!("{}/agents/me", h.base_url))
+        .header("X-API-Key", "invalid_tok_123")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_bad.status(), 401);
+
+    // 2. Owner can view token again; Worker calling view token gets 403
+    let r_view_worker = h
+        .http
+        .get(format!("{}/admin/api/agents/{wrk_id}/token", h.base_url))
+        .bearer_auth(&wrk_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_view_worker.status(), 403);
+
+    let r_view_owner = h
+        .http
+        .get(format!("{}/admin/api/agents/{wrk_id}/token", h.base_url))
+        .header(reqwest::header::COOKIE, &h.owner_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_view_owner.status(), 200);
+    let view_body: Value = r_view_owner.json().await.unwrap();
+    assert_eq!(view_body["token"], wrk_tok);
+
+    // 3. Owner deletes agent -> token immediately invalidated (401) and agent gone from list
+    let r_del = h
+        .http
+        .delete(format!("{}/admin/api/agents/{wrk_id}", h.base_url))
+        .header(reqwest::header::COOKIE, &h.owner_cookie)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_del.status(), 200);
+    assert_eq!(r_del.json::<Value>().await.unwrap()["deleted"], true);
+
+    let r_after = h
+        .http
+        .get(format!("{}/agents/me", h.base_url))
+        .bearer_auth(&wrk_tok)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r_after.status(), 401);
+}

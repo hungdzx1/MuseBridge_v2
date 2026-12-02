@@ -73,6 +73,7 @@ impl Db {
                 max_concurrent_tasks INTEGER NOT NULL DEFAULT 2,
                 token_hash TEXT NOT NULL,
                 token_hint TEXT NOT NULL,
+                token_enc TEXT NOT NULL DEFAULT '',
                 last_heartbeat_at TEXT,
                 created_at TEXT NOT NULL,
                 updated_at TEXT NOT NULL
@@ -176,7 +177,15 @@ impl Db {
                 ON audit_logs(id DESC);
             ",
         )
-        .map_err(|e| format!("DB migration failed: {e}"))
+        .map_err(|e| format!("DB migration failed: {e}"))?;
+
+        // Idempotent column migration for existing SQLite databases created before v2.2.1
+        let _ = conn.execute(
+            "ALTER TABLE agents ADD COLUMN token_enc TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+
+        Ok(())
     }
 
     // -------------------------------------------------------------------------
@@ -301,11 +310,13 @@ impl Db {
         capabilities: &[String],
         trust_level: u8,
         max_concurrent_tasks: u32,
+        session_secret: &str,
         owner_actor: &str,
     ) -> Result<(Agent, String), ApiError> {
         let clean_name = validate_display_name(display_name)?;
         let raw_token = generate_raw_agent_token();
         let token_hash = sha256_hex(raw_token.as_bytes());
+        let token_enc = crate::auth::encrypt_token_for_owner(session_secret, &raw_token);
         let token_hint = raw_token
             .chars()
             .rev()
@@ -344,9 +355,9 @@ impl Db {
             tx.execute(
                 "INSERT INTO agents(
                     agent_id, display_name, role, status, capabilities_json,
-                    trust_level, max_concurrent_tasks, token_hash, token_hint,
+                    trust_level, max_concurrent_tasks, token_hash, token_hint, token_enc,
                     last_heartbeat_at, created_at, updated_at
-                 ) VALUES(?1, ?2, ?3, 'active', ?4, ?5, ?6, ?7, ?8, NULL, ?9, ?9)",
+                 ) VALUES(?1, ?2, ?3, 'active', ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10, ?10)",
                 params![
                     agent_id,
                     clean_name,
@@ -356,6 +367,7 @@ impl Db {
                     max_conc,
                     token_hash,
                     token_hint,
+                    token_enc,
                     now,
                 ],
             )
@@ -573,10 +585,12 @@ impl Db {
         &self,
         agent_id: &str,
         reactivate: bool,
+        session_secret: &str,
         owner_actor: &str,
     ) -> Result<(Agent, String), ApiError> {
         let raw_token = generate_raw_agent_token();
         let token_hash = sha256_hex(raw_token.as_bytes());
+        let token_enc = crate::auth::encrypt_token_for_owner(session_secret, &raw_token);
         let token_hint = raw_token
             .chars()
             .rev()
@@ -591,13 +605,13 @@ impl Db {
             let conn = self.conn.lock().map_err(|e| ApiError::internal(e.to_string()))?;
             if reactivate {
                 conn.execute(
-                    "UPDATE agents SET token_hash = ?1, token_hint = ?2, status = 'active', updated_at = ?3 WHERE agent_id = ?4",
-                    params![token_hash, token_hint, now, agent_id],
+                    "UPDATE agents SET token_hash = ?1, token_hint = ?2, token_enc = ?3, status = 'active', updated_at = ?4 WHERE agent_id = ?5",
+                    params![token_hash, token_hint, token_enc, now, agent_id],
                 )
             } else {
                 conn.execute(
-                    "UPDATE agents SET token_hash = ?1, token_hint = ?2, updated_at = ?3 WHERE agent_id = ?4",
-                    params![token_hash, token_hint, now, agent_id],
+                    "UPDATE agents SET token_hash = ?1, token_hint = ?2, token_enc = ?3, updated_at = ?4 WHERE agent_id = ?5",
+                    params![token_hash, token_hint, token_enc, now, agent_id],
                 )
             }
             .map_err(|e| ApiError::internal(e.to_string()))?
@@ -617,6 +631,76 @@ impl Db {
             .get_agent(agent_id)?
             .ok_or_else(|| ApiError::not_found("Agent missing"))?;
         Ok((agent, raw_token))
+    }
+
+    pub fn get_agent_token_enc(&self, agent_id: &str) -> Result<Option<(Agent, String)>, ApiError> {
+        let conn = self.conn.lock().map_err(|e| ApiError::internal(e.to_string()))?;
+        conn.query_row(
+            "SELECT agent_id, display_name, role, status, capabilities_json,
+                    trust_level, max_concurrent_tasks, last_heartbeat_at,
+                    created_at, updated_at, token_hint, token_enc
+             FROM agents WHERE agent_id = ?1",
+            params![agent_id],
+            |r| {
+                let agent = row_to_agent(r)?;
+                let enc: String = r.get(11)?;
+                Ok((agent, enc))
+            },
+        )
+        .optional()
+        .map_err(|e| ApiError::internal(e.to_string()))
+    }
+
+    pub fn delete_agent(&self, agent_id: &str, owner_actor: &str) -> Result<Agent, ApiError> {
+        let agent = self
+            .get_agent(agent_id)?
+            .ok_or_else(|| ApiError::not_found("Không tìm thấy agent"))?;
+
+        {
+            let mut conn = self.conn.lock().map_err(|e| ApiError::internal(e.to_string()))?;
+            let tx = conn.transaction().map_err(|e| ApiError::internal(e.to_string()))?;
+
+            tx.execute(
+                "DELETE FROM task_events WHERE task_id IN (SELECT task_id FROM tasks WHERE assigned_to = ?1 OR created_by = ?1)",
+                params![agent_id],
+            )
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+
+            tx.execute(
+                "DELETE FROM files WHERE task_id IN (SELECT task_id FROM tasks WHERE assigned_to = ?1 OR created_by = ?1)",
+                params![agent_id],
+            )
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+
+            tx.execute(
+                "DELETE FROM tasks WHERE assigned_to = ?1 OR created_by = ?1",
+                params![agent_id],
+            )
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+
+            tx.execute(
+                "DELETE FROM delegations WHERE agent_id = ?1",
+                params![agent_id],
+            )
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+
+            tx.execute("DELETE FROM agents WHERE agent_id = ?1", params![agent_id])
+                .map_err(|e| ApiError::internal(e.to_string()))?;
+
+            tx.commit().map_err(|e| ApiError::internal(e.to_string()))?;
+        }
+
+        self.append_audit(
+            owner_actor,
+            "agent_deleted",
+            Some(agent_id),
+            serde_json::json!({
+                "display_name": agent.display_name,
+                "role": agent.role.as_str(),
+            }),
+        )?;
+
+        Ok(agent)
     }
 
     pub fn update_heartbeat(&self, agent_id: &str) -> Result<(), ApiError> {
