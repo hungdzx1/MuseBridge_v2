@@ -14,6 +14,7 @@ pub struct WakeupDispatcher {
     cooldown_secs: u64,
     http: reqwest::Client,
     last_triggered: Arc<Mutex<HashMap<String, Instant>>>,
+    trailing_scheduled: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl WakeupDispatcher {
@@ -29,6 +30,7 @@ impl WakeupDispatcher {
             cooldown_secs,
             http,
             last_triggered: Arc::new(Mutex::new(HashMap::new())),
+            trailing_scheduled: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -115,7 +117,7 @@ impl WakeupDispatcher {
         Ok(body)
     }
 
-    /// Fire-and-forget asynchronous wakeup with per-agent debounce/cooldown.
+    /// Fire-and-forget asynchronous wakeup with trailing cooldown & retry-on-busy.
     pub fn trigger_async(
         &self,
         db: Db,
@@ -127,38 +129,101 @@ impl WakeupDispatcher {
             return;
         }
 
-        // Check debounce / cooldown in memory before spawning
-        {
+        // Check debounce / cooldown in memory; if inside cooldown, schedule 1 trailing wakeup
+        // instead of dropping the notification permanently.
+        let wait_secs = {
             let mut map = match self.last_triggered.lock() {
                 Ok(m) => m,
                 Err(_) => return,
             };
             let now = Instant::now();
             if let Some(prev) = map.get(&agent_id) {
-                if now.duration_since(*prev) < Duration::from_secs(self.cooldown_secs) {
-                    tracing::debug!(
-                        agent_id = %agent_id,
-                        reason = %reason,
-                        "Wakeup skipped due to cooldown"
-                    );
-                    return;
+                let elapsed = now.duration_since(*prev);
+                let cd = Duration::from_secs(self.cooldown_secs);
+                if elapsed < cd {
+                    let rem = (cd - elapsed).as_secs().max(1);
+                    let mut trailing = match self.trailing_scheduled.lock() {
+                        Ok(t) => t,
+                        Err(_) => return,
+                    };
+                    let already = trailing.contains_key(&agent_id);
+                    trailing.insert(agent_id.clone(), reason.clone());
+                    if already {
+                        tracing::debug!(
+                            agent_id = %agent_id,
+                            reason = %reason,
+                            "Wakeup coalesced into existing trailing retry"
+                        );
+                        return;
+                    }
+                    Some(rem)
+                } else {
+                    map.insert(agent_id.clone(), now);
+                    None
                 }
+            } else {
+                map.insert(agent_id.clone(), now);
+                None
             }
-            map.insert(agent_id.clone(), now);
-        }
+        };
 
         let this = self.clone();
         tokio::spawn(async move {
-            if let Err(e) = this
-                .execute_wakeup(&db, &session_secret, &agent_id, &reason, false)
-                .await
-            {
-                tracing::warn!(
-                    agent_id = %agent_id,
-                    reason = %reason,
-                    error = %e.message,
-                    "Background push wakeup failed"
-                );
+            let mut active_reason = reason;
+            if let Some(delay) = wait_secs {
+                tokio::time::sleep(Duration::from_secs(delay)).await;
+                if let Ok(mut trailing) = this.trailing_scheduled.lock() {
+                    if let Some(latest) = trailing.remove(&agent_id) {
+                        active_reason = latest;
+                    }
+                }
+                if let Ok(mut map) = this.last_triggered.lock() {
+                    map.insert(agent_id.clone(), Instant::now());
+                }
+                if !has_pending_work(&db, &agent_id) {
+                    return;
+                }
+            }
+
+            // Up to 4 automatic retries if the agent is currently busy (`skipped_busy` / `skipped_in_flight`)
+            for attempt in 0..=4u8 {
+                match this
+                    .execute_wakeup(&db, &session_secret, &agent_id, &active_reason, false)
+                    .await
+                {
+                    Ok(body) => {
+                        let st = body.get("status").and_then(|v| v.as_str()).unwrap_or("");
+                        if matches!(st, "skipped_busy" | "skipped_in_flight") && attempt < 4 {
+                            let retry_delay = this.cooldown_secs.clamp(15, 30);
+                            tracing::info!(
+                                agent_id = %agent_id,
+                                status = %st,
+                                attempt = attempt + 1,
+                                retry_delay,
+                                "Agent busy; scheduling automatic wakeup retry"
+                            );
+                            tokio::time::sleep(Duration::from_secs(retry_delay)).await;
+                            if !has_pending_work(&db, &agent_id) {
+                                tracing::debug!(
+                                    agent_id = %agent_id,
+                                    "Pending work already handled before wakeup retry"
+                                );
+                                break;
+                            }
+                            continue;
+                        }
+                        break;
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            agent_id = %agent_id,
+                            reason = %active_reason,
+                            error = %e.message,
+                            "Background push wakeup failed"
+                        );
+                        break;
+                    }
+                }
             }
         });
     }
@@ -296,5 +361,35 @@ impl WakeupDispatcher {
         );
 
         Ok(body)
+    }
+}
+
+fn has_pending_work(db: &Db, agent_id: &str) -> bool {
+    let Ok(Some(agent)) = db.get_agent(agent_id) else {
+        return false;
+    };
+    if agent.status != AgentStatus::Active {
+        return false;
+    }
+    match agent.role {
+        AgentRole::Worker => db
+            .get_inbox_version(agent_id)
+            .map(|(count, _, global_stop)| !global_stop && count > 0)
+            .unwrap_or(false),
+        AgentRole::Manager => {
+            if let Ok((true, _)) = db.get_global_stop() {
+                return false;
+            }
+            let has_submitted = db
+                .list_tasks_filtered(Some(agent_id), None, None, Some("submitted"), None, 1)
+                .map(|v| !v.is_empty())
+                .unwrap_or(false);
+            if has_submitted {
+                return true;
+            }
+            db.list_tasks_filtered(Some(agent_id), None, None, Some("needs_approval"), None, 1)
+                .map(|v| !v.is_empty())
+                .unwrap_or(false)
+        }
     }
 }

@@ -348,7 +348,26 @@ def _send_wakeup_cdp(req: WakeupRequest) -> dict[str, Any]:
                     "elapsed_ms": int((time.time() - t0) * 1000),
                 }
 
-        # Focus textarea and inject message via React prototype setter
+        # Focus textarea with a real mouse click (matching muse2api) and inject message via React prototype setter
+        try:
+            rect_json = cdp.js(
+                "(function(){var t=document.querySelector('textarea');if(!t)return null;"
+                "t.scrollIntoView({block:'center',inline:'nearest'});t.focus();"
+                "var r=t.getBoundingClientRect();"
+                "return JSON.stringify({x:Math.round(r.left+r.width/2),y:Math.round(r.top+r.height/2)});})()",
+                timeout=5.0,
+            )
+            if rect_json:
+                pt = json.loads(rect_json)
+                for ev in ("mousePressed", "mouseReleased"):
+                    cdp.send(
+                        "Input.dispatchMouseEvent",
+                        {"type": ev, "x": pt["x"], "y": pt["y"], "button": "left", "clickCount": 1},
+                    )
+                time.sleep(0.1)
+        except Exception:
+            pass
+
         setter_js = (
             "(function(t){var ta=document.querySelector('textarea');"
             "if(!ta) return 0;"
