@@ -55,6 +55,9 @@ async fn spawn_harness(lease_duration_secs: i64) -> TestHarness {
         rate_limit_default_per_min: 120,
         rate_limit_inbox_version_per_min: 600,
         forbidden_keywords_extra: Vec::new(),
+        wakeup_service_url: None,
+        wakeup_api_key: String::new(),
+        wakeup_cooldown_secs: 20,
     };
 
     let db = Db::open(&config.database_path).unwrap();
@@ -1867,4 +1870,220 @@ async fn test_22_flattened_drive_output_folder_v23() {
         assert_eq!(got, orig_data);
         assert_eq!(sha256_hex(&got), orig_sha);
     }
+}
+
+#[tokio::test]
+async fn test_26_push_wakeup_config_and_triggers() {
+    use axum::{routing::{get, post}, Json, Router};
+    use std::sync::{Arc, Mutex};
+
+    let received: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let rec_clone = received.clone();
+
+    let mock_wakeup_app = Router::new()
+        .route("/healthz", get(|| async { Json(json!({ "ok": true, "service": "mock-wakeup" })) }))
+        .route(
+            "/wakeup",
+            post(move |Json(payload): Json<Value>| {
+                let rec = rec_clone.clone();
+                async move {
+                    rec.lock().unwrap().push(payload);
+                    Json(json!({ "ok": true, "status": "sent", "detail": "mock sent", "elapsed_ms": 12 }))
+                }
+            }),
+        )
+        .route(
+            "/test-proxy",
+            post(|Json(_p): Json<Value>| async {
+                Json(json!({ "ok": true, "ip": "1.2.3.4", "country": "SG", "warning_vn": false }))
+            }),
+        );
+
+    let wk_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let wk_addr = wk_listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(wk_listener, mock_wakeup_app).await.unwrap();
+    });
+    let wk_url = format!("http://127.0.0.1:{}", wk_addr.port());
+
+    // Build custom harness wired to mock wakeup sidecar
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://127.0.0.1:{}", addr.port());
+    let db_path = std::env::temp_dir().join(format!(
+        "muse_bridge_v2_wk_test_{}.db",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let owner_pw = "test-owner-pass-wakeup";
+    let config = AppConfig {
+        host: "127.0.0.1".to_string(),
+        port: addr.port(),
+        public_base_url: base_url.clone(),
+        database_path: db_path.to_string_lossy().to_string(),
+        owner_password_hash: sha256_hex(owner_pw.as_bytes()),
+        session_secret: "wakeup_test_session_secret_32_chars_minimum".to_string(),
+        drive_backend: DriveBackendKind::Mock,
+        google_client_id: String::new(),
+        google_client_secret: String::new(),
+        drive_refresh_token: None,
+        drive_root_folder_id: None,
+        url_allowlist: Vec::new(),
+        default_delegation_days: 7,
+        lease_duration_secs: 1800,
+        max_lease_renewals: 2,
+        rate_limit_default_per_min: 1000,
+        rate_limit_inbox_version_per_min: 2000,
+        forbidden_keywords_extra: Vec::new(),
+        wakeup_service_url: Some(wk_url),
+        wakeup_api_key: "wk-secret".to_string(),
+        wakeup_cooldown_secs: 3,
+    };
+    let db = Db::open(&config.database_path).unwrap();
+    let mock_drive = Arc::new(MockDriveBackend::new(base_url.clone()));
+    let state = build_app_state(config, db, Some(mock_drive));
+    let app = build_router(state);
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let http = Client::new();
+    let login = http
+        .post(format!("{base_url}/admin/login"))
+        .json(&json!({ "password": owner_pw }))
+        .send()
+        .await
+        .unwrap();
+    let owner_cookie = login
+        .headers()
+        .get(reqwest::header::SET_COOKIE)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+        .to_string();
+
+    // Create Manager & Worker
+    let mgr_res: Value = http
+        .post(format!("{base_url}/admin/api/agents"))
+        .header(reqwest::header::COOKIE, &owner_cookie)
+        .json(&json!({ "display_name": "QL-WK", "role": "manager", "capabilities": [], "trust_level": 1, "max_concurrent_tasks": 2 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let mgr_id = mgr_res["agent"]["agent_id"].as_str().unwrap().to_string();
+    let mgr_tok = mgr_res["token"].as_str().unwrap().to_string();
+
+    let wrk_res: Value = http
+        .post(format!("{base_url}/admin/api/agents"))
+        .header(reqwest::header::COOKIE, &owner_cookie)
+        .json(&json!({ "display_name": "NV-WK", "role": "worker", "capabilities": ["research"], "trust_level": 1, "max_concurrent_tasks": 2 }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let wrk_id = wrk_res["agent"]["agent_id"].as_str().unwrap().to_string();
+    let wrk_tok = wrk_res["token"].as_str().unwrap().to_string();
+
+    http.post(format!("{base_url}/admin/api/delegations"))
+        .header(reqwest::header::COOKIE, &owner_cookie)
+        .json(&json!({ "agent_id": wrk_id, "template_ids": ["research"], "trust_level": 1, "duration_days": 7, "note": "ok" }))
+        .send()
+        .await
+        .unwrap();
+
+    // Configure Push Wakeup for BOTH Worker and Manager (encrypted cookie + proxy)
+    for (aid, ck, px) in [
+        (&wrk_id, "hatch_sess=wrk_secret_cookie", "http://u:p@10.0.0.1:8080"),
+        (&mgr_id, "hatch_sess=mgr_secret_cookie", "socks5://u:p@10.0.0.2:1080"),
+    ] {
+        let up = http
+            .put(format!("{base_url}/admin/api/agents/{aid}/wakeup"))
+            .header(reqwest::header::COOKIE, &owner_cookie)
+            .json(&json!({
+                "enabled": true,
+                "cookie": ck,
+                "proxy_url": px,
+                "skip_if_busy": true
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(up.status(), 200);
+        let body: Value = up.json().await.unwrap();
+        assert_eq!(body["wakeup"]["enabled"], true);
+        assert_eq!(body["wakeup"]["has_cookie"], true);
+        // Proxy password must never be exposed in proxy_hint
+        assert!(!body["wakeup"]["proxy_hint"].as_str().unwrap().contains("u:p"));
+    }
+
+    // 1. Manager creates task -> should automatically wake up Worker
+    let t_res = http
+        .post(format!("{base_url}/tasks"))
+        .bearer_auth(&mgr_tok)
+        .json(&json!({
+            "template_id": "research",
+            "assigned_to": wrk_id,
+            "title": "Test wakeup worker",
+            "params": { "question": "Check wakeup", "sources_hint": "2026" },
+            "idempotency_key": "wk-idem-1"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(t_res.status(), 201);
+    let tid = t_res.json::<Value>().await.unwrap()["task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    {
+        let calls = received.lock().unwrap();
+        assert_eq!(calls.len(), 1, "Worker should be woken up once on task creation");
+        assert_eq!(calls[0]["agent_id"], wrk_id);
+        assert_eq!(calls[0]["cookie"], "hatch_sess=wrk_secret_cookie");
+        assert_eq!(calls[0]["proxy_url"], "http://u:p@10.0.0.1:8080");
+        assert!(calls[0]["message"].as_str().unwrap().contains("GET /inbox"));
+    }
+
+    // 2. Worker marks needs_approval -> should automatically wake up Manager
+    let na = http
+        .post(format!("{base_url}/tasks/{tid}/needs-approval"))
+        .bearer_auth(&wrk_tok)
+        .json(&json!({ "reason": "Cần Owner duyệt lần đầu" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(na.status(), 200);
+
+    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    {
+        let calls = received.lock().unwrap();
+        assert_eq!(calls.len(), 2, "Manager should be woken up when Worker updates task");
+        assert_eq!(calls[1]["agent_id"], mgr_id);
+        assert_eq!(calls[1]["cookie"], "hatch_sess=mgr_secret_cookie");
+        assert_eq!(calls[1]["skip_if_busy"], true);
+        assert!(calls[1]["message"].as_str().unwrap().contains("GET /tasks?mine=created"));
+    }
+
+    // 3. Test proxy endpoint works through sidecar
+    let tp: Value = http
+        .post(format!("{base_url}/admin/api/wakeup/test-proxy"))
+        .header(reqwest::header::COOKIE, &owner_cookie)
+        .json(&json!({ "proxy_url": "http://u:p@10.0.0.1:8080" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(tp["ok"], true);
+    assert_eq!(tp["country"], "SG");
 }

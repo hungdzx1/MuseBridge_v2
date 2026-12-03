@@ -27,6 +27,9 @@ pub struct AppConfig {
     pub rate_limit_default_per_min: u32,
     pub rate_limit_inbox_version_per_min: u32,
     pub forbidden_keywords_extra: Vec<String>,
+    pub wakeup_service_url: Option<String>,
+    pub wakeup_api_key: String,
+    pub wakeup_cooldown_secs: u64,
 }
 
 impl AppConfig {
@@ -136,6 +139,22 @@ impl AppConfig {
             .filter(|s| !s.is_empty())
             .collect();
 
+        let wakeup_service_url = env::var("WAKEUP_SERVICE_URL")
+            .ok()
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty());
+
+        let wakeup_api_key = env::var("WAKEUP_API_KEY")
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+
+        let wakeup_cooldown_secs = env::var("WAKEUP_COOLDOWN_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(20)
+            .clamp(3, 600);
+
         Self {
             host,
             port,
@@ -155,6 +174,9 @@ impl AppConfig {
             rate_limit_default_per_min,
             rate_limit_inbox_version_per_min,
             forbidden_keywords_extra,
+            wakeup_service_url,
+            wakeup_api_key,
+            wakeup_cooldown_secs,
         }
     }
 }

@@ -53,7 +53,22 @@ Sau khi deploy:
 
 ---
 
-## 4. Chạy kiểm thử nghiệm thu (18 test Spec §13)
+## 4. Chạy trọn bộ kèm Push Wakeup (Docker Compose — Khuyên dùng)
+
+Để loại bỏ độ trễ chờ poll, `MuseBridgeV2` tích hợp sẵn sidecar **Push Wakeup** (`services/muse-wakeup/`, Chromium Headless + CDP):
+- Khi Manager giao việc / yêu cầu sửa (`revision`) / Owner duyệt task → tự động bắn chuông đánh thức **Worker** gọi `GET /inbox` ngay.
+- Khi Worker nộp bài (`submit`) / báo lỗi / cần duyệt → tự động bắn chuông đánh thức **Manager** gọi `GET /tasks?mine=created` để nghiệm thu (có `skip_if_busy` để không chen ngang lúc Owner đang chat trực tiếp với Manager).
+- Hỗ trợ cấu hình **bật/tắt, Cookie `hatch_sess` (mã hóa bằng `SESSION_SECRET`), Proxy riêng từng nick, Test Proxy cảnh báo IP VN và Test đánh thức ngay** trên `/admin` → tab **Agents & Delegations** → nút **⚡ Wakeup**.
+
+```bash
+cp .env.example .env
+# Điền OWNER_PASSWORD, SESSION_SECRET, GOOGLE_CLIENT_ID/SECRET và WAKEUP_API_KEY trong .env
+docker compose up -d --build
+```
+
+---
+
+## 5. Chạy kiểm thử nghiệm thu (Spec §13 + Push Wakeup)
 
 ```bash
 cargo test -- --nocapture

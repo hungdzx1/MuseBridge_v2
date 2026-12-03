@@ -8,6 +8,7 @@ pub mod rate_limit;
 pub mod routes;
 pub mod security;
 pub mod templates;
+pub mod wakeup;
 
 use crate::auth::HasAppState;
 use crate::config::AppConfig;
@@ -16,6 +17,7 @@ use crate::drive::google::GoogleDriveBackend;
 use crate::drive::mock::MockDriveBackend;
 use crate::drive::DriveBackend;
 use crate::rate_limit::RateLimiter;
+use crate::wakeup::WakeupDispatcher;
 use axum::{
     extract::DefaultBodyLimit,
     routing::{get, patch, post, put},
@@ -33,6 +35,7 @@ pub struct AppState {
     pub drive: Arc<dyn DriveBackend>,
     pub google_drive: Option<Arc<GoogleDriveBackend>>,
     pub mock_drive: Option<Arc<MockDriveBackend>>,
+    pub wakeup: WakeupDispatcher,
 }
 
 impl HasAppState for AppState {
@@ -58,6 +61,11 @@ pub fn build_app_state(
         config.rate_limit_default_per_min,
         config.rate_limit_inbox_version_per_min,
     );
+    let wakeup = WakeupDispatcher::new(
+        config.wakeup_service_url.clone(),
+        config.wakeup_api_key.clone(),
+        config.wakeup_cooldown_secs,
+    );
 
     if let Some(mock) = mock_override {
         return Arc::new(AppState {
@@ -67,6 +75,7 @@ pub fn build_app_state(
             drive: mock.clone(),
             google_drive: None,
             mock_drive: Some(mock),
+            wakeup,
         });
     }
 
@@ -80,6 +89,7 @@ pub fn build_app_state(
                 drive: mock.clone(),
                 google_drive: None,
                 mock_drive: Some(mock),
+                wakeup,
             })
         }
         config::DriveBackendKind::Google => {
@@ -91,6 +101,7 @@ pub fn build_app_state(
                 drive: g.clone(),
                 google_drive: Some(g),
                 mock_drive: None,
+                wakeup,
             })
         }
     }
@@ -186,6 +197,18 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/admin/api/agents/{id}/rotate-token",
             post(routes::owner::rotate_agent_token),
+        )
+        .route(
+            "/admin/api/agents/{id}/wakeup",
+            put(routes::owner::update_agent_wakeup),
+        )
+        .route(
+            "/admin/api/agents/{id}/wakeup/test",
+            post(routes::owner::test_agent_wakeup),
+        )
+        .route(
+            "/admin/api/wakeup/test-proxy",
+            post(routes::owner::test_wakeup_proxy),
         )
         .route(
             "/admin/api/delegations",

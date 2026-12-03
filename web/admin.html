@@ -465,18 +465,29 @@
       const drv = ov.drive || {};
       const drvLine = document.getElementById('driveStatusLine');
       const oauthBtn = document.getElementById('btnOAuth');
+      let drvHtml = '';
       if (drv.backend === 'mock') {
-        drvLine.innerHTML = `<span class="badge b-blue">Mock Drive Test</span> ${esc(drv.email || '')}`;
+        drvHtml = `<span class="badge b-blue">Mock Drive Test</span> ${esc(drv.email || '')}`;
         oauthBtn.classList.add('hidden');
       } else if (drv.connected) {
         const usedGb = ((drv.quota_usage_bytes || 0) / 1e9).toFixed(2);
         const limGb = drv.quota_limit_bytes ? (drv.quota_limit_bytes / 1e9).toFixed(2) + ' GB' : '?';
-        drvLine.innerHTML = `<span class="badge b-green">Drive OK</span> ${esc(drv.email || '')} · ${usedGb}/${limGb}`;
+        drvHtml = `<span class="badge b-green">Drive OK</span> ${esc(drv.email || '')} · ${usedGb}/${limGb}`;
         oauthBtn.textContent = 'Cấp lại Google Drive OAuth';
       } else {
-        drvLine.innerHTML = `<span class="badge b-yellow">Chưa nối Drive</span> ${esc(drv.error || 'Bấm nút Kết nối Google Drive OAuth bên phải')}`;
+        drvHtml = `<span class="badge b-yellow">Chưa nối Drive</span> ${esc(drv.error || 'Bấm nút Kết nối Google Drive OAuth bên phải')}`;
         oauthBtn.textContent = 'Kết nối Google Drive OAuth';
       }
+      const wk = ov.wakeup_service || {};
+      let wkHtml = '';
+      if (!wk.configured) {
+        wkHtml = ` · <span class="badge b-gray">Wakeup: Chưa cấu hình</span>`;
+      } else if (wk.ok) {
+        wkHtml = ` · <span class="badge b-green">Wakeup OK</span>`;
+      } else {
+        wkHtml = ` · <span class="badge b-red" title="${esc(wk.detail || '')}">Wakeup Lỗi</span>`;
+      }
+      drvLine.innerHTML = drvHtml + wkHtml;
     }
 
     async function toggleGlobalStop() {
@@ -501,15 +512,22 @@
         ? '<div style="color:var(--muted);">Chưa có agent nào. Sang tab "Agents & Delegations" để tạo.</div>'
         : agentsCache.map(a => {
             const stCls = a.status === 'active' ? 'b-green' : a.status === 'paused' ? 'b-yellow' : 'b-red';
+            const wk = a.wakeup || {};
+            const wkBadge = wk.enabled
+              ? (wk.has_cookie ? '<span class="badge b-green">⚡ Wakeup BẬT</span>' : '<span class="badge b-yellow">⚡ Thiếu cookie</span>')
+              : '<span class="badge b-gray">Wakeup TẮT</span>';
+            const wkLast = wk.last_wakeup_status
+              ? `<br/>Wakeup gần nhất: <strong>${esc(wk.last_wakeup_status)}</strong> (${esc(wk.last_wakeup_at || '')})`
+              : '';
             return `<div style="background:var(--panel2);border:1px solid var(--border);border-radius:10px;padding:10px;">
               <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;">
                 <strong>${esc(a.display_name)}</strong>
-                <span class="badge ${stCls}">${esc(a.status)}</span>
+                <div style="display:flex;gap:4px;align-items:center;">${wkBadge}<span class="badge ${stCls}">${esc(a.status)}</span></div>
               </div>
               <div class="mono" style="color:var(--muted);font-size:11px;margin-top:2px;">${esc(a.agent_id)} · ${esc(a.role)}</div>
               <div style="font-size:11px;color:var(--muted);margin-top:6px;">
                 Trust: <strong>${a.trust_level}</strong> · Max: ${a.max_concurrent_tasks}<br/>
-                Heartbeat: ${a.last_heartbeat_at ? esc(a.last_heartbeat_at) : 'chưa có'}
+                Heartbeat: ${a.last_heartbeat_at ? esc(a.last_heartbeat_at) : 'chưa có'}${wkLast}
               </div>
             </div>`;
           }).join('');
@@ -524,13 +542,18 @@
       // Render Agents Table on Tab 2
       document.getElementById('agentsBody').innerHTML = agentsCache.map(a => {
         const stCls = a.status === 'active' ? 'b-green' : a.status === 'paused' ? 'b-yellow' : 'b-red';
+        const wk = a.wakeup || {};
+        const wkLine = wk.enabled
+          ? `<span class="badge ${wk.has_cookie ? 'b-green' : 'b-yellow'}">⚡ ${wk.has_cookie ? 'BẬT' : 'Thiếu cookie'}</span>${wk.proxy_hint ? ' <span class="mono" style="font-size:10px;color:var(--muted);">' + esc(wk.proxy_hint) + '</span>' : ''}`
+          : `<span class="badge b-gray">Wakeup TẮT</span>`;
         return `<tr>
           <td><strong>${esc(a.display_name)}</strong><div class="mono" style="color:var(--muted);font-size:11px;">${esc(a.agent_id)}</div></td>
           <td><span class="badge b-blue">${esc(a.role)}</span></td>
-          <td><span class="badge ${stCls}">${esc(a.status)}</span></td>
+          <td><span class="badge ${stCls}">${esc(a.status)}</span><div style="margin-top:4px;">${wkLine}</div></td>
           <td><div class="mono">${esc((a.capabilities || []).join(', '))}</div><div style="font-size:11px;color:var(--muted);">Trust ${a.trust_level} · Max ${a.max_concurrent_tasks}</div></td>
           <td class="mono">...${esc(a.token_hint)}</td>
           <td style="display:flex;gap:5px;flex-wrap:wrap;">
+            <button class="btn btn-sm btn-primary" onclick="openWakeupModal('${esc(a.agent_id)}')">⚡ Wakeup</button>
             <button class="btn btn-sm btn-success" onclick="viewToken('${esc(a.agent_id)}')">Xem Token</button>
             <button class="btn btn-sm" onclick="renameAgent('${esc(a.agent_id)}','${esc(a.display_name)}')">Đổi tên</button>
             ${a.status === 'active' ? `<button class="btn btn-sm" onclick="agentAction('${esc(a.agent_id)}','pause')">Pause</button>` : ''}
@@ -768,6 +791,125 @@
         showTokenModal(res.agent.display_name, res.token);
         refreshAll();
       } catch (err) { showToast(err.message, true); }
+    }
+
+    function openWakeupModal(agentId) {
+      const a = agentsCache.find(x => x.agent_id === agentId);
+      if (!a) return;
+      const wk = a.wakeup || {};
+      const roleNote = a.role === 'manager'
+        ? 'Manager sẽ được đánh thức khi Worker nộp bài / báo lỗi / cần duyệt. Nên bật "Bỏ qua nếu đang bận" để không chen ngang lúc bạn đang chat.'
+        : 'Worker sẽ được đánh thức ngay khi Manager giao task mới, yêu cầu sửa (revision), hoặc Owner duyệt task.';
+      document.getElementById('modalContent').innerHTML = `
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;">
+          <div>
+            <div style="font-weight:800;font-size:15px;">⚡ Cấu hình Push Wakeup — ${esc(a.display_name)}</div>
+            <div class="mono" style="font-size:11px;color:var(--muted);">${esc(a.agent_id)} · ${esc(a.role)}</div>
+          </div>
+          <button class="btn btn-sm" onclick="closeModal()">Đóng</button>
+        </div>
+        <div style="font-size:12px;color:var(--muted);margin-bottom:12px;background:var(--panel2);padding:8px 10px;border-radius:8px;border:1px solid var(--border);">
+          ${esc(roleNote)}
+        </div>
+        <div style="display:flex;flex-direction:column;gap:10px;">
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;">
+            <input type="checkbox" id="wkEnabled" ${wk.enabled ? 'checked' : ''} />
+            <strong>Bật tự động đánh thức (Push Wakeup) cho tài khoản này</strong>
+          </label>
+          <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-size:12px;color:var(--muted);">
+            <input type="checkbox" id="wkSkipBusy" ${wk.skip_if_busy !== false ? 'checked' : ''} />
+            Bỏ qua nếu Muse đang gõ trả lời (không chen ngang)
+          </label>
+          <div>
+            <label style="font-size:11px;color:var(--muted);display:block;margin-bottom:4px;">
+              Cookie Muse (<code>hatch_sess</code> hoặc chuỗi Cookie đầy đủ) — Trạng thái:
+              ${wk.has_cookie ? '<span class="badge b-green">Đã lưu (mã hóa)</span>' : '<span class="badge b-yellow">Chưa có</span>'}
+            </label>
+            <textarea id="wkCookie" rows="2" placeholder="${wk.has_cookie ? 'Để trống nếu giữ nguyên cookie cũ...' : 'Dán giá trị hatch_sess hoặc Cookie header của nick Muse này...'}" style="width:100%;font-family:monospace;font-size:11px;"></textarea>
+            ${wk.has_cookie ? '<label style="font-size:11px;color:#fca5a5;display:inline-flex;align-items:center;gap:5px;margin-top:4px;"><input type="checkbox" id="wkClearCookie" /> Xóa cookie đã lưu</label>' : ''}
+          </div>
+          <div>
+            <label style="font-size:11px;color:var(--muted);display:block;margin-bottom:4px;">
+              Proxy nước ngoài riêng cho nick này (khuyên dùng cùng IP với trình duyệt của nick) — Hiện tại:
+              <span class="mono">${wk.proxy_hint ? esc(wk.proxy_hint) : 'Không dùng proxy'}</span>
+            </label>
+            <div style="display:flex;gap:6px;">
+              <input id="wkProxy" placeholder="${wk.proxy_hint ? 'Để trống để giữ proxy cũ, hoặc nhập proxy mới...' : 'http://user:pass@host:port hoặc socks5://user:pass@host:port'}" style="flex:1;font-family:monospace;font-size:11px;" />
+              <button type="button" class="btn btn-sm" onclick="testWakeupProxyUI()">Test Proxy</button>
+            </div>
+            ${wk.proxy_hint ? '<label style="font-size:11px;color:#fca5a5;display:inline-flex;align-items:center;gap:5px;margin-top:4px;"><input type="checkbox" id="wkClearProxy" /> Xóa proxy đã lưu</label>' : ''}
+            <div id="wkProxyResult" style="font-size:11px;margin-top:4px;"></div>
+          </div>
+          ${wk.last_wakeup_at ? `<div style="font-size:11px;color:var(--muted);background:var(--panel2);padding:8px;border-radius:8px;">Lần đánh thức gần nhất: <strong>${esc(wk.last_wakeup_status || '')}</strong> lúc <span class="mono">${esc(wk.last_wakeup_at)}</span><br/>${esc(wk.last_wakeup_detail || '')}</div>` : ''}
+          <div id="wkActionStatus" style="font-size:12px;"></div>
+          <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:6px;">
+            <button type="button" class="btn btn-sm" onclick="testWakeupNow('${esc(a.agent_id)}')">⚡ Test đánh thức ngay</button>
+            <button type="button" class="btn btn-primary" onclick="saveWakeupSettings('${esc(a.agent_id)}')">Lưu cấu hình</button>
+          </div>
+        </div>
+      `;
+      document.getElementById('modalBackdrop').classList.remove('hidden');
+    }
+
+    async function saveWakeupSettings(agentId) {
+      const statusEl = document.getElementById('wkActionStatus');
+      statusEl.textContent = 'Đang lưu...';
+      try {
+        const body = {
+          enabled: document.getElementById('wkEnabled').checked,
+          skip_if_busy: document.getElementById('wkSkipBusy').checked,
+          cookie: document.getElementById('wkCookie').value.trim() || null,
+          clear_cookie: document.getElementById('wkClearCookie')?.checked || false,
+          proxy_url: document.getElementById('wkProxy').value.trim() || null,
+          clear_proxy: document.getElementById('wkClearProxy')?.checked || false,
+        };
+        await apiFetch(`/admin/api/agents/${encodeURIComponent(agentId)}/wakeup`, {
+          method: 'PUT',
+          body: JSON.stringify(body),
+        });
+        showToast('Đã lưu cấu hình Push Wakeup!');
+        closeModal();
+        refreshAll();
+      } catch (err) {
+        statusEl.innerHTML = `<span style="color:#f87171;">${esc(err.message)}</span>`;
+      }
+    }
+
+    async function testWakeupProxyUI() {
+      const resEl = document.getElementById('wkProxyResult');
+      const proxyUrl = document.getElementById('wkProxy').value.trim() || null;
+      resEl.textContent = 'Đang kiểm tra IP đầu ra...';
+      try {
+        const r = await apiFetch('/admin/api/wakeup/test-proxy', {
+          method: 'POST',
+          body: JSON.stringify({ proxy_url: proxyUrl }),
+        });
+        if (!r.ok) {
+          resEl.innerHTML = `<span style="color:#f87171;">Lỗi: ${esc(r.error || 'Không kết nối được')}</span>`;
+        } else if (r.warning_vn) {
+          resEl.innerHTML = `<span style="color:#fbbf24;">⚠️ CẢNH BÁO IP VIỆT NAM: ${esc(r.ip)} (${esc(r.country)} · ${esc(r.org || '')}) — không nên dùng cho Muse!</span>`;
+        } else {
+          resEl.innerHTML = `<span style="color:#34d399;">✅ IP OK: ${esc(r.ip)} (${esc(r.country)} · ${esc(r.city || '')} · ${esc(r.org || '')})</span>`;
+        }
+      } catch (err) {
+        resEl.innerHTML = `<span style="color:#f87171;">${esc(err.message)}</span>`;
+      }
+    }
+
+    async function testWakeupNow(agentId) {
+      const statusEl = document.getElementById('wkActionStatus');
+      statusEl.innerHTML = '<span style="color:var(--muted);">⏳ Đang mở Chromium Headless & gửi tín hiệu đánh thức (mất ~5–15 giây)...</span>';
+      try {
+        const r = await apiFetch(`/admin/api/agents/${encodeURIComponent(agentId)}/wakeup/test`, {
+          method: 'POST',
+          body: '{}',
+        });
+        const color = r.ok ? '#34d399' : '#f87171';
+        statusEl.innerHTML = `<span style="color:${color};">Kết quả: <strong>${esc(r.status || '')}</strong> — ${esc(r.detail || '')} ${r.elapsed_ms ? '(' + r.elapsed_ms + 'ms)' : ''}</span>`;
+        refreshAll();
+      } catch (err) {
+        statusEl.innerHTML = `<span style="color:#f87171;">${esc(err.message)}</span>`;
+      }
     }
 
     async function revokeDelegation(id) {

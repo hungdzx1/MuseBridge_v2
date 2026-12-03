@@ -2,7 +2,7 @@ use crate::auth::{AuthAgent, Scope};
 use crate::db::generate_id;
 use crate::drive::sanitize_filename;
 use crate::error::{parse_json_bytes, ApiError};
-use crate::models::{AgentRole, AgentStatus, RiskTier, Task, YellowReason};
+use crate::models::{AgentRole, AgentStatus, RiskTier, Task, TaskStatus, YellowReason};
 use crate::security::{
     collect_strings, compute_dedupe_hash, compute_payload_hash, contains_disallowed_url,
     scan_forbidden_content, scan_possible_secret,
@@ -230,6 +230,12 @@ pub async fn create_task(
     )?;
 
     let status_code = if created_new {
+        state.wakeup.trigger_async(
+            state.db.clone(),
+            state.config.session_secret.clone(),
+            task.assigned_to.clone(),
+            format!("new_task:{}", task.task_id),
+        );
         StatusCode::CREATED
     } else {
         StatusCode::OK
@@ -313,6 +319,14 @@ pub async fn review_task(
     let updated = state
         .db
         .review_task(&id, &auth.agent, payload.decision.trim(), payload.note.trim())?;
+    if updated.status == TaskStatus::Revision {
+        state.wakeup.trigger_async(
+            state.db.clone(),
+            state.config.session_secret.clone(),
+            updated.assigned_to.clone(),
+            format!("revision:{}", updated.task_id),
+        );
+    }
     Ok(Json(updated))
 }
 

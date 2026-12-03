@@ -1,9 +1,17 @@
 use crate::config::sha256_hex;
 use crate::error::ApiError;
 use crate::models::{
-    Agent, AgentRole, AgentStatus, AuditLog, Delegation, FileRecord, OutputSlotSpec, RiskTier,
-    Task, TaskDetailResponse, TaskEvent, TaskStatus, YellowReason,
+    Agent, AgentRole, AgentStatus, AgentWakeupInfo, AuditLog, Delegation, FileRecord,
+    OutputSlotSpec, RiskTier, Task, TaskDetailResponse, TaskEvent, TaskStatus, YellowReason,
 };
+
+#[derive(Debug, Clone)]
+pub struct WakeupCredentialsRow {
+    pub enabled: bool,
+    pub cookie_enc: String,
+    pub proxy_enc: String,
+    pub skip_if_busy: bool,
+}
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde_json::Value;
@@ -176,6 +184,19 @@ impl Db {
             );
             CREATE INDEX IF NOT EXISTS idx_audit_logs_at
                 ON audit_logs(id DESC);
+
+            CREATE TABLE IF NOT EXISTS agent_wakeup (
+                agent_id TEXT PRIMARY KEY REFERENCES agents(agent_id) ON DELETE CASCADE,
+                enabled INTEGER NOT NULL DEFAULT 0,
+                cookie_enc TEXT NOT NULL DEFAULT '',
+                proxy_enc TEXT NOT NULL DEFAULT '',
+                proxy_hint TEXT NOT NULL DEFAULT '',
+                skip_if_busy INTEGER NOT NULL DEFAULT 1,
+                last_wakeup_at TEXT,
+                last_wakeup_status TEXT,
+                last_wakeup_detail TEXT,
+                updated_at TEXT NOT NULL
+            );
             ",
         )
         .map_err(|e| format!("DB migration failed: {e}"))?;
@@ -401,16 +422,21 @@ impl Db {
 
     pub fn get_agent(&self, agent_id: &str) -> Result<Option<Agent>, ApiError> {
         let conn = self.conn.lock().map_err(|e| ApiError::internal(e.to_string()))?;
-        conn.query_row(
-            "SELECT agent_id, display_name, role, status, capabilities_json,
-                    trust_level, max_concurrent_tasks, last_heartbeat_at,
-                    created_at, updated_at, token_hint
-             FROM agents WHERE agent_id = ?1",
-            params![agent_id],
-            row_to_agent,
-        )
-        .optional()
-        .map_err(|e| ApiError::internal(e.to_string()))
+        let mut agent = conn
+            .query_row(
+                "SELECT agent_id, display_name, role, status, capabilities_json,
+                        trust_level, max_concurrent_tasks, last_heartbeat_at,
+                        created_at, updated_at, token_hint
+                 FROM agents WHERE agent_id = ?1",
+                params![agent_id],
+                row_to_agent,
+            )
+            .optional()
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        if let Some(ref mut a) = agent {
+            a.wakeup = load_agent_wakeup_info(&conn, &a.agent_id)?;
+        }
+        Ok(agent)
     }
 
     pub fn find_agent_by_token_hash(&self, token_hash: &str) -> Result<Option<(Agent, String)>, ApiError> {
@@ -446,9 +472,143 @@ impl Db {
             .map_err(|e| ApiError::internal(e.to_string()))?;
         let mut out = Vec::new();
         for item in rows {
-            out.push(item.map_err(|e| ApiError::internal(e.to_string()))?);
+            let mut a = item.map_err(|e| ApiError::internal(e.to_string()))?;
+            a.wakeup = load_agent_wakeup_info(&conn, &a.agent_id)?;
+            out.push(a);
         }
         Ok(out)
+    }
+
+    pub fn get_agent_wakeup_credentials(
+        &self,
+        agent_id: &str,
+    ) -> Result<Option<WakeupCredentialsRow>, ApiError> {
+        let conn = self.conn.lock().map_err(|e| ApiError::internal(e.to_string()))?;
+        conn.query_row(
+            "SELECT enabled, cookie_enc, proxy_enc, skip_if_busy
+             FROM agent_wakeup WHERE agent_id = ?1",
+            params![agent_id],
+            |r| {
+                Ok(WakeupCredentialsRow {
+                    enabled: r.get::<_, i64>(0)? != 0,
+                    cookie_enc: r.get(1)?,
+                    proxy_enc: r.get(2)?,
+                    skip_if_busy: r.get::<_, i64>(3)? != 0,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| ApiError::internal(e.to_string()))
+    }
+
+    pub fn upsert_agent_wakeup(
+        &self,
+        agent_id: &str,
+        enabled: bool,
+        cookie: Option<&str>,
+        clear_cookie: bool,
+        proxy_url: Option<&str>,
+        clear_proxy: bool,
+        skip_if_busy: bool,
+        session_secret: &str,
+        owner_actor: &str,
+    ) -> Result<AgentWakeupInfo, ApiError> {
+        let _agent = self
+            .get_agent(agent_id)?
+            .ok_or_else(|| ApiError::not_found("Không tìm thấy agent"))?;
+
+        let now = now_iso();
+        let existing = self.get_agent_wakeup_credentials(agent_id)?;
+
+        let new_cookie_enc = if clear_cookie {
+            String::new()
+        } else if let Some(raw) = cookie.map(str::trim).filter(|s| !s.is_empty()) {
+            crate::auth::encrypt_token_for_owner(session_secret, raw)
+        } else {
+            existing.as_ref().map(|e| e.cookie_enc.clone()).unwrap_or_default()
+        };
+
+        let (new_proxy_enc, new_proxy_hint) = if clear_proxy {
+            (String::new(), String::new())
+        } else if let Some(raw) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+            let enc = crate::auth::encrypt_token_for_owner(session_secret, raw);
+            let hint = mask_proxy_hint(raw);
+            (enc, hint)
+        } else {
+            let conn = self.conn.lock().map_err(|e| ApiError::internal(e.to_string()))?;
+            let prev_hint: String = conn
+                .query_row(
+                    "SELECT proxy_hint FROM agent_wakeup WHERE agent_id = ?1",
+                    params![agent_id],
+                    |r| r.get(0),
+                )
+                .optional()
+                .map_err(|e| ApiError::internal(e.to_string()))?
+                .unwrap_or_default();
+            (
+                existing.as_ref().map(|e| e.proxy_enc.clone()).unwrap_or_default(),
+                prev_hint,
+            )
+        };
+
+        {
+            let conn = self.conn.lock().map_err(|e| ApiError::internal(e.to_string()))?;
+            conn.execute(
+                "INSERT INTO agent_wakeup (
+                    agent_id, enabled, cookie_enc, proxy_enc, proxy_hint, skip_if_busy, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+                 ON CONFLICT(agent_id) DO UPDATE SET
+                    enabled = excluded.enabled,
+                    cookie_enc = excluded.cookie_enc,
+                    proxy_enc = excluded.proxy_enc,
+                    proxy_hint = excluded.proxy_hint,
+                    skip_if_busy = excluded.skip_if_busy,
+                    updated_at = excluded.updated_at",
+                params![
+                    agent_id,
+                    if enabled { 1 } else { 0 },
+                    new_cookie_enc,
+                    new_proxy_enc,
+                    new_proxy_hint,
+                    if skip_if_busy { 1 } else { 0 },
+                    now,
+                ],
+            )
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+        }
+
+        self.append_audit(
+            owner_actor,
+            "agent_wakeup_updated",
+            Some(agent_id),
+            serde_json::json!({
+                "enabled": enabled,
+                "has_cookie": !new_cookie_enc.is_empty(),
+                "proxy_hint": new_proxy_hint,
+                "skip_if_busy": skip_if_busy,
+            }),
+        )?;
+
+        let conn = self.conn.lock().map_err(|e| ApiError::internal(e.to_string()))?;
+        load_agent_wakeup_info(&conn, agent_id)
+    }
+
+    pub fn record_agent_wakeup_result(
+        &self,
+        agent_id: &str,
+        status: &str,
+        detail: &str,
+    ) -> Result<(), ApiError> {
+        let conn = self.conn.lock().map_err(|e| ApiError::internal(e.to_string()))?;
+        let now = now_iso();
+        conn.execute(
+            "UPDATE agent_wakeup
+             SET last_wakeup_at = ?1, last_wakeup_status = ?2, last_wakeup_detail = ?3, updated_at = ?1
+             WHERE agent_id = ?4",
+            params![now, status, detail, agent_id],
+        )
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+        Ok(())
     }
 
     pub fn update_agent(
@@ -685,6 +845,12 @@ impl Db {
 
             tx.execute(
                 "DELETE FROM delegations WHERE agent_id = ?1",
+                params![agent_id],
+            )
+            .map_err(|e| ApiError::internal(e.to_string()))?;
+
+            tx.execute(
+                "DELETE FROM agent_wakeup WHERE agent_id = ?1",
                 params![agent_id],
             )
             .map_err(|e| ApiError::internal(e.to_string()))?;
@@ -1997,7 +2163,46 @@ fn row_to_agent(r: &Row<'_>) -> rusqlite::Result<Agent> {
         created_at: r.get(8)?,
         updated_at: r.get(9)?,
         token_hint: r.get(10)?,
+        wakeup: AgentWakeupInfo::default(),
     })
+}
+
+fn load_agent_wakeup_info(conn: &Connection, agent_id: &str) -> Result<AgentWakeupInfo, ApiError> {
+    let info = conn
+        .query_row(
+            "SELECT enabled, cookie_enc, proxy_hint, skip_if_busy,
+                    last_wakeup_at, last_wakeup_status, last_wakeup_detail
+             FROM agent_wakeup WHERE agent_id = ?1",
+            params![agent_id],
+            |r| {
+                let cookie_enc: String = r.get(1)?;
+                Ok(AgentWakeupInfo {
+                    enabled: r.get::<_, i64>(0)? != 0,
+                    has_cookie: !cookie_enc.trim().is_empty(),
+                    proxy_hint: r.get(2)?,
+                    skip_if_busy: r.get::<_, i64>(3)? != 0,
+                    last_wakeup_at: r.get(4)?,
+                    last_wakeup_status: r.get(5)?,
+                    last_wakeup_detail: r.get(6)?,
+                })
+            },
+        )
+        .optional()
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(info.unwrap_or_default())
+}
+
+fn mask_proxy_hint(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if let Some((scheme, rest)) = trimmed.split_once("://") {
+        let host_part = rest.rsplit_once('@').map(|(_, h)| h).unwrap_or(rest);
+        format!("{scheme}://{host_part}")
+    } else {
+        trimmed.rsplit_once('@').map(|(_, h)| h).unwrap_or(trimmed).to_string()
+    }
 }
 
 fn row_to_delegation(r: &Row<'_>) -> rusqlite::Result<Delegation> {

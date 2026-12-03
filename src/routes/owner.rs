@@ -187,11 +187,13 @@ pub async fn overview(
         }),
     };
     let templates = list_templates();
+    let wakeup_service = state.wakeup.health().await;
 
     Ok(Json(json!({
         "global_stop": global_stop,
         "global_stop_reason": global_stop_reason,
         "drive": drive,
+        "wakeup_service": wakeup_service,
         "agents_count": agents.len(),
         "tasks_recent_count": tasks.len(),
         "templates": templates,
@@ -199,6 +201,7 @@ pub async fn overview(
             "default_delegation_days": state.config.default_delegation_days,
             "lease_duration_secs": state.config.lease_duration_secs,
             "max_lease_renewals": state.config.max_lease_renewals,
+            "wakeup_cooldown_secs": state.config.wakeup_cooldown_secs,
         }
     })))
 }
@@ -455,6 +458,12 @@ pub async fn admin_approve_task(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let note = payload.map(|Json(p)| p.note).unwrap_or_default();
     let task = state.db.owner_approve_task(&id, &auth.actor, &note)?;
+    state.wakeup.trigger_async(
+        state.db.clone(),
+        state.config.session_secret.clone(),
+        task.assigned_to.clone(),
+        format!("owner_approved:{}", task.task_id),
+    );
     Ok(Json(json!({ "task": task })))
 }
 
@@ -542,6 +551,76 @@ pub async fn google_oauth_callback(
     };
     g.exchange_oauth_code(&code).await?;
     Ok(Redirect::temporary("/admin").into_response())
+}
+
+#[derive(Debug, Deserialize)]
+pub struct UpdateAgentWakeupRequest {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub cookie: Option<String>,
+    #[serde(default)]
+    pub clear_cookie: bool,
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+    #[serde(default)]
+    pub clear_proxy: bool,
+    #[serde(default = "default_skip_if_busy")]
+    pub skip_if_busy: bool,
+}
+
+fn default_skip_if_busy() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TestProxyRequest {
+    #[serde(default)]
+    pub proxy_url: Option<String>,
+}
+
+pub async fn update_agent_wakeup(
+    State(state): State<Arc<AppState>>,
+    auth: AuthOwner,
+    Path(id): Path<String>,
+    Json(payload): Json<UpdateAgentWakeupRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let info = state.db.upsert_agent_wakeup(
+        &id,
+        payload.enabled,
+        payload.cookie.as_deref(),
+        payload.clear_cookie,
+        payload.proxy_url.as_deref(),
+        payload.clear_proxy,
+        payload.skip_if_busy,
+        &state.config.session_secret,
+        &auth.actor,
+    )?;
+    Ok(Json(json!({ "ok": true, "wakeup": info })))
+}
+
+pub async fn test_agent_wakeup(
+    State(state): State<Arc<AppState>>,
+    _auth: AuthOwner,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let result = state
+        .wakeup
+        .trigger_now(&state.db, &state.config.session_secret, &id, "owner_manual_test")
+        .await?;
+    Ok(Json(result))
+}
+
+pub async fn test_wakeup_proxy(
+    State(state): State<Arc<AppState>>,
+    _auth: AuthOwner,
+    Json(payload): Json<TestProxyRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let result = state
+        .wakeup
+        .test_proxy(payload.proxy_url.as_deref())
+        .await?;
+    Ok(Json(result))
 }
 
 /// Explicit guard so if any Manager/Worker hits `/delegations`, server returns 403 (§2.2).

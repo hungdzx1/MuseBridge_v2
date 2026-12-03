@@ -132,6 +132,12 @@ pub async fn needs_approval(
     }
     scan_possible_secret(&[reason])?;
     let task = state.db.mark_needs_approval(&id, &auth.agent, reason)?;
+    state.wakeup.trigger_async(
+        state.db.clone(),
+        state.config.session_secret.clone(),
+        task.created_by.clone(),
+        format!("needs_approval:{}", task.task_id),
+    );
     Ok(Json(task))
 }
 
@@ -152,6 +158,12 @@ pub async fn submit_task(
     }
     scan_possible_secret(&[note])?;
     let task = state.db.submit_task(&id, &auth.agent, note)?;
+    state.wakeup.trigger_async(
+        state.db.clone(),
+        state.config.session_secret.clone(),
+        task.created_by.clone(),
+        format!("submitted:{}", task.task_id),
+    );
     Ok(Json(task))
 }
 
@@ -174,6 +186,12 @@ pub async fn fail_task(
     let task = state
         .db
         .fail_or_reject_task(&id, &auth.agent, TaskStatus::Failed, reason)?;
+    state.wakeup.trigger_async(
+        state.db.clone(),
+        state.config.session_secret.clone(),
+        task.created_by.clone(),
+        format!("failed:{}", task.task_id),
+    );
     Ok(Json(task))
 }
 
@@ -199,5 +217,11 @@ pub async fn reject_forbidden(
         TaskStatus::RejectedForbidden,
         reason,
     )?;
+    state.wakeup.trigger_async(
+        state.db.clone(),
+        state.config.session_secret.clone(),
+        task.created_by.clone(),
+        format!("rejected_forbidden:{}", task.task_id),
+    );
     Ok(Json(task))
 }

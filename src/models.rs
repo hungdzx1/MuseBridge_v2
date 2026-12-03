@@ -52,6 +52,17 @@ impl AgentStatus {
     }
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AgentWakeupInfo {
+    pub enabled: bool,
+    pub has_cookie: bool,
+    pub proxy_hint: String,
+    pub skip_if_busy: bool,
+    pub last_wakeup_at: Option<String>,
+    pub last_wakeup_status: Option<String>,
+    pub last_wakeup_detail: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Agent {
     pub agent_id: String,
@@ -65,6 +76,8 @@ pub struct Agent {
     pub created_at: String,
     pub updated_at: String,
     pub token_hint: String,
+    #[serde(default)]
+    pub wakeup: AgentWakeupInfo,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

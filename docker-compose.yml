@@ -1,0 +1,34 @@
+services:
+  muse-wakeup:
+    build:
+      context: ./services/muse-wakeup
+    container_name: muse-bridge-v2-wakeup
+    restart: unless-stopped
+    shm_size: "1gb"
+    environment:
+      - WAKEUP_PORT=18620
+      - WAKEUP_API_KEY=${WAKEUP_API_KEY:-change_me_wakeup_secret}
+      - WAKEUP_MAX_CONCURRENCY=${WAKEUP_MAX_CONCURRENCY:-3}
+    expose:
+      - "18620"
+
+  bridge-v2:
+    build:
+      context: .
+    container_name: muse-bridge-v2-server
+    restart: unless-stopped
+    depends_on:
+      - muse-wakeup
+    ports:
+      - "${PORT:-8080}:8080"
+    volumes:
+      - ./data:/data
+    env_file:
+      - .env
+    environment:
+      - HOST=0.0.0.0
+      - PORT=8080
+      - DATABASE_PATH=/data/bridge_v2.db
+      - WAKEUP_SERVICE_URL=http://muse-wakeup:18620
+      - WAKEUP_API_KEY=${WAKEUP_API_KEY:-change_me_wakeup_secret}
+      - WAKEUP_COOLDOWN_SECS=${WAKEUP_COOLDOWN_SECS:-20}
