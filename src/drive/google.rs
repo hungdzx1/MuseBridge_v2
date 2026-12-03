@@ -491,15 +491,13 @@ impl DriveBackend for GoogleDriveBackend {
                 .await?;
             (input_id, format!("{ROOT_FOLDER_NAME}/{task_folder_name}/input"))
         } else {
+            // v2.3 §11.2: Flatten output/ — all output files live directly under output/ with {slot}-- prefix
             let output_id = self
                 .ensure_child_folder(&token, Some(&task_folder_id), "output")
                 .await?;
-            let slot_id = self
-                .ensure_child_folder(&token, Some(&output_id), slot)
-                .await?;
             (
-                slot_id,
-                format!("{ROOT_FOLDER_NAME}/{task_folder_name}/output/{slot}"),
+                output_id,
+                format!("{ROOT_FOLDER_NAME}/{task_folder_name}/output"),
             )
         };
 

@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>MuseBridge v2.2 — Kênh Quản Trị Owner</title>
+  <title>MuseBridge v2.3 — Kênh Quản Trị Owner</title>
   <style>
     :root {
       --bg: #0b0c0f;
@@ -125,7 +125,7 @@
       <div class="brand" style="margin-bottom: 14px;">
         <div class="logo">M2</div>
         <div>
-          <div style="font-weight:800;font-size:15px;">MuseBridge v2.2</div>
+          <div style="font-weight:800;font-size:15px;">MuseBridge v2.3</div>
           <div style="color:var(--muted);font-size:11px;">Kênh quản trị riêng của Owner</div>
         </div>
       </div>
@@ -145,7 +145,7 @@
         <div class="brand">
           <div class="logo">M2</div>
           <div>
-            <div style="font-weight:800;font-size:14px;">MuseBridge v2.2 <span class="badge b-gray">Owner</span></div>
+            <div style="font-weight:800;font-size:14px;">MuseBridge v2.3 <span class="badge b-gray">Owner</span></div>
             <div id="driveStatusLine" style="font-size:11px;color:var(--muted);">Đang kiểm tra Google Drive...</div>
           </div>
         </div>
@@ -275,6 +275,7 @@
                 <select id="agTrust" style="width:100%;">
                   <option value="0">0 (Thử việc - hỏi Owner)</option>
                   <option value="1">1 (Tự làm việc XANH)</option>
+                  <option value="2">2 (Tự làm XANH + VÀNG-thường)</option>
                 </select>
               </div>
               <div>
@@ -307,6 +308,7 @@
                 <label style="font-size:11px;color:var(--muted);display:block;margin-bottom:4px;">Trust level</label>
                 <select id="dlgTrust" style="width:100%;">
                   <option value="1">1 (Tự làm việc XANH)</option>
+                  <option value="2">2 (Tự làm XANH + VÀNG-thường)</option>
                   <option value="0">0 (Hỏi Owner mọi việc)</option>
                 </select>
               </div>
@@ -564,7 +566,7 @@
               </td>
               <td class="mono">${esc(t.template_id)}</td>
               <td><strong>${esc(t.assigned_to_name)}</strong><div class="mono" style="color:var(--muted);font-size:11px;">${esc(t.assigned_to)}</div></td>
-              <td><span class="badge ${rkCls}">${esc(t.risk_tier)}</span></td>
+              <td><span class="badge ${rkCls}">${esc(t.risk_tier)}${t.yellow_reason ? ' · ' + esc(t.yellow_reason) : ''}</span></td>
               <td><span class="badge ${stCls}">${esc(t.status)}</span></td>
               <td class="mono" style="font-size:11px;color:var(--muted);">${esc(t.updated_at)}</td>
               <td style="display:flex;gap:5px;flex-wrap:wrap;">
@@ -639,7 +641,7 @@
           <button class="btn btn-sm" onclick="closeModal()">Đóng</button>
         </div>
         <div class="mono" style="color:var(--muted);margin-bottom:10px;">
-          ${esc(d.task_id)} · Template: ${esc(d.template_id)} · Nhân viên: ${esc(d.assigned_to_name)} (${esc(d.assigned_to)})<br/>
+          ${esc(d.task_id)} · Template: ${esc(d.template_id)} · Nhân viên: ${esc(d.assigned_to_name)} (${esc(d.assigned_to)}) · Rủi ro: ${esc(d.risk_tier)}${d.yellow_reason ? ' (' + esc(d.yellow_reason) + ')' : ''}<br/>
           payload_hash: ${esc(d.payload_hash)}
         </div>
         <strong>Params:</strong>

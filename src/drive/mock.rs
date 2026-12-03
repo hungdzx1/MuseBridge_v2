@@ -101,6 +101,30 @@ impl MockDriveBackend {
             .unwrap_or_default()
     }
 
+    pub fn list_child_folders(&self, parent_id: &str) -> Vec<MockFolder> {
+        self.folders
+            .lock()
+            .map(|m| {
+                m.values()
+                    .filter(|f| f.parent_id.as_deref() == Some(parent_id))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn list_files_in_folder(&self, folder_id: &str) -> Vec<MockFile> {
+        self.files
+            .lock()
+            .map(|m| {
+                m.values()
+                    .filter(|f| !f.trashed && f.parent_id == folder_id)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     pub fn seed_owner_inbox_file(&self, name: &str, content_type: &str, bytes: Vec<u8>) -> String {
         let fid = format!("drv_file_{}", &Uuid::new_v4().simple().to_string()[..12]);
         if let Ok(mut map) = self.files.lock() {
@@ -239,11 +263,11 @@ impl DriveBackend for MockDriveBackend {
             let fid = self.ensure_child_folder_sync(&task_folder_id, "input");
             (fid, format!("Bridge-v2/{task_folder_name}/input"))
         } else {
+            // v2.3 §11.2: Flatten output/ — all output files placed directly inside output/
             let out_id = self.ensure_child_folder_sync(&task_folder_id, "output");
-            let slot_id = self.ensure_child_folder_sync(&out_id, slot);
             (
-                slot_id,
-                format!("Bridge-v2/{task_folder_name}/output/{slot}"),
+                out_id,
+                format!("Bridge-v2/{task_folder_name}/output"),
             )
         };
 

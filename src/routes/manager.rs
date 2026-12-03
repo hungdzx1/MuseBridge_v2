@@ -2,7 +2,7 @@ use crate::auth::{AuthAgent, Scope};
 use crate::db::generate_id;
 use crate::drive::sanitize_filename;
 use crate::error::{parse_json_bytes, ApiError};
-use crate::models::{AgentRole, AgentStatus, RiskTier, Task};
+use crate::models::{AgentRole, AgentStatus, RiskTier, Task, YellowReason};
 use crate::security::{
     collect_strings, compute_dedupe_hash, compute_payload_hash, contains_disallowed_url,
     scan_forbidden_content, scan_possible_secret,
@@ -184,18 +184,21 @@ pub async fn create_task(
         ));
     }
 
-    // 8. Compute risk_tier (§6.2)
-    let mut risk_tier = tpl.default_risk;
-    if contains_disallowed_url(&strings_to_scan, &state.config.url_allowlist) {
-        risk_tier = RiskTier::Yellow;
-    }
-    if !state
+    // 8. Compute risk_tier + yellow_reason (§6.2, §6.2.1 — VÀNG-bất-thường overrides VÀNG-thường)
+    let has_external_url = contains_disallowed_url(&strings_to_scan, &state.config.url_allowlist);
+    let is_first_template_use = !state
         .db
-        .has_prior_task_for_delegation_template(&latest_del.delegation_id, &payload.template_id)?
-    {
-        // Spec §6.2: first task of a template in a delegation is always yellow
-        risk_tier = RiskTier::Yellow;
-    }
+        .has_prior_task_for_delegation_template(&latest_del.delegation_id, &payload.template_id)?;
+
+    let (risk_tier, yellow_reason) = if has_external_url {
+        (RiskTier::Yellow, Some(YellowReason::ExternalUrl))
+    } else if is_first_template_use {
+        (RiskTier::Yellow, Some(YellowReason::FirstTemplateUse))
+    } else if tpl.default_risk == RiskTier::Yellow {
+        (RiskTier::Yellow, Some(YellowReason::FileProcessTemplate))
+    } else {
+        (RiskTier::Green, None)
+    };
 
     // 9. Compute payload_hash & dedupe_hash
     let payload_hash = compute_payload_hash(
@@ -217,6 +220,7 @@ pub async fn create_task(
         &worker.display_name,
         &latest_del.delegation_id,
         risk_tier,
+        yellow_reason,
         &payload.params,
         &tpl.output_slots,
         idempotency_key,

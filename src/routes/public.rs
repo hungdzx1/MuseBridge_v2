@@ -7,7 +7,7 @@ pub async fn healthz() -> impl IntoResponse {
     Json(json!({
         "ok": true,
         "service": "muse-bridge-v2",
-        "version": "2.2"
+        "version": "2.3"
     }))
 }
 

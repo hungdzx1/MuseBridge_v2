@@ -2,7 +2,7 @@ use crate::config::sha256_hex;
 use crate::error::ApiError;
 use crate::models::{
     Agent, AgentRole, AgentStatus, AuditLog, Delegation, FileRecord, OutputSlotSpec, RiskTier,
-    Task, TaskDetailResponse, TaskEvent, TaskStatus,
+    Task, TaskDetailResponse, TaskEvent, TaskStatus, YellowReason,
 };
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Row};
@@ -105,6 +105,7 @@ impl Db {
                 assigned_to_name TEXT NOT NULL,
                 delegation_id TEXT NOT NULL REFERENCES delegations(delegation_id),
                 risk_tier TEXT NOT NULL,
+                yellow_reason TEXT,
                 params_json TEXT NOT NULL,
                 output_slots_json TEXT NOT NULL,
                 status TEXT NOT NULL,
@@ -179,9 +180,13 @@ impl Db {
         )
         .map_err(|e| format!("DB migration failed: {e}"))?;
 
-        // Idempotent column migration for existing SQLite databases created before v2.2.1
+        // Idempotent column migrations for existing SQLite databases
         let _ = conn.execute(
             "ALTER TABLE agents ADD COLUMN token_enc TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE tasks ADD COLUMN yellow_reason TEXT",
             [],
         );
 
@@ -329,7 +334,7 @@ impl Db {
         let agent_id = generate_id("agt");
         let now = now_iso();
         let caps_json = serde_json::to_string(capabilities).unwrap_or_else(|_| "[]".to_string());
-        let trust = trust_level.min(1) as i64;
+        let trust = trust_level.min(2) as i64;
         let max_conc = max_concurrent_tasks.clamp(1, 20) as i64;
 
         {
@@ -384,7 +389,7 @@ impl Db {
                 "display_name": clean_name,
                 "role": role.as_str(),
                 "capabilities": capabilities,
-                "trust_level": trust_level.min(1),
+                "trust_level": trust_level.min(2),
             }),
         )?;
 
@@ -467,7 +472,7 @@ impl Db {
             Some(c) => serde_json::to_string(c).unwrap_or_else(|_| "[]".to_string()),
             None => serde_json::to_string(&current.capabilities).unwrap_or_else(|_| "[]".to_string()),
         };
-        let next_trust = new_trust_level.unwrap_or(current.trust_level).min(1) as i64;
+        let next_trust = new_trust_level.unwrap_or(current.trust_level).min(2) as i64;
         let next_conc = new_max_concurrent
             .unwrap_or(current.max_concurrent_tasks)
             .clamp(1, 20) as i64;
@@ -737,7 +742,7 @@ impl Db {
         let expires_at = (now + Duration::seconds(duration_secs.max(1)))
             .to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let tpls_json = serde_json::to_string(template_ids).unwrap_or_else(|_| "[]".to_string());
-        let trust = trust_level.min(1) as i64;
+        let trust = trust_level.min(2) as i64;
 
         {
             let conn = self.conn.lock().map_err(|e| ApiError::internal(e.to_string()))?;
@@ -773,7 +778,7 @@ impl Db {
             serde_json::json!({
                 "agent_id": agent_id,
                 "template_ids": template_ids,
-                "trust_level": trust_level.min(1),
+                "trust_level": trust_level.min(2),
                 "expires_at": expires_at,
             }),
         )?;
@@ -874,6 +879,7 @@ impl Db {
         assigned_to_name: &str,
         delegation_id: &str,
         risk_tier: RiskTier,
+        yellow_reason: Option<YellowReason>,
         params_val: &Value,
         output_slots: &[OutputSlotSpec],
         idempotency_key: &str,
@@ -930,16 +936,16 @@ impl Db {
         tx.execute(
             "INSERT INTO tasks(
                 task_id, template_id, title, created_by, assigned_to, assigned_to_name,
-                delegation_id, risk_tier, params_json, output_slots_json, status,
+                delegation_id, risk_tier, yellow_reason, params_json, output_slots_json, status,
                 revision_count, max_revisions, idempotency_key, payload_hash, dedupe_hash,
                 possible_duplicate_of, lease_owner, lease_expires_at, lease_renew_count,
                 drive_folder_id, deadline_at, result_note, created_at, updated_at
              ) VALUES(
                 ?1, ?2, ?3, ?4, ?5, ?6,
-                ?7, ?8, ?9, ?10, 'pending',
-                0, 2, ?11, ?12, ?13,
-                ?14, NULL, NULL, 0,
-                NULL, ?15, NULL, ?16, ?16
+                ?7, ?8, ?9, ?10, ?11, 'pending',
+                0, 2, ?12, ?13, ?14,
+                ?15, NULL, NULL, 0,
+                NULL, ?16, NULL, ?17, ?17
              )",
             params![
                 task_id,
@@ -950,6 +956,7 @@ impl Db {
                 assigned_to_name,
                 delegation_id,
                 risk_tier.as_str(),
+                yellow_reason.map(|r| r.as_str()),
                 params_json,
                 slots_json,
                 idempotency_key,
@@ -2031,17 +2038,18 @@ fn get_task_with_conn(conn: &Connection, task_id: &str) -> Result<Option<Task>, 
     let row = conn
         .query_row(
             "SELECT task_id, template_id, title, created_by, assigned_to, assigned_to_name,
-                    delegation_id, risk_tier, params_json, output_slots_json, status,
+                    delegation_id, risk_tier, yellow_reason, params_json, output_slots_json, status,
                     revision_count, max_revisions, idempotency_key, payload_hash,
                     possible_duplicate_of, lease_owner, lease_expires_at, lease_renew_count,
                     drive_folder_id, deadline_at, result_note, created_at, updated_at
              FROM tasks WHERE task_id = ?1",
             params![task_id],
             |r| {
-                let params_s: String = r.get(8)?;
-                let slots_s: String = r.get(9)?;
-                let status_s: String = r.get(10)?;
                 let risk_s: String = r.get(7)?;
+                let yellow_s: Option<String> = r.get(8)?;
+                let params_s: String = r.get(9)?;
+                let slots_s: String = r.get(10)?;
+                let status_s: String = r.get(11)?;
                 Ok(Task {
                     task_id: r.get(0)?,
                     template_id: r.get(1)?,
@@ -2051,23 +2059,24 @@ fn get_task_with_conn(conn: &Connection, task_id: &str) -> Result<Option<Task>, 
                     assigned_to_name: r.get(5)?,
                     delegation_id: r.get(6)?,
                     risk_tier: RiskTier::from_str(&risk_s),
+                    yellow_reason: yellow_s.as_deref().and_then(YellowReason::from_str),
                     params: serde_json::from_str(&params_s).unwrap_or(Value::Object(Default::default())),
                     input_files: Vec::new(),
                     output_slots: serde_json::from_str(&slots_s).unwrap_or_default(),
                     status: TaskStatus::from_str(&status_s).unwrap_or(TaskStatus::Pending),
-                    revision_count: r.get::<_, i64>(11)? as u32,
-                    max_revisions: r.get::<_, i64>(12)? as u32,
-                    idempotency_key: r.get(13)?,
-                    payload_hash: r.get(14)?,
-                    possible_duplicate_of: r.get(15)?,
-                    lease_owner: r.get(16)?,
-                    lease_expires_at: r.get(17)?,
-                    lease_renew_count: r.get::<_, i64>(18)? as u32,
-                    drive_folder_id: r.get(19)?,
-                    deadline_at: r.get(20)?,
-                    result_note: r.get(21)?,
-                    created_at: r.get(22)?,
-                    updated_at: r.get(23)?,
+                    revision_count: r.get::<_, i64>(12)? as u32,
+                    max_revisions: r.get::<_, i64>(13)? as u32,
+                    idempotency_key: r.get(14)?,
+                    payload_hash: r.get(15)?,
+                    possible_duplicate_of: r.get(16)?,
+                    lease_owner: r.get(17)?,
+                    lease_expires_at: r.get(18)?,
+                    lease_renew_count: r.get::<_, i64>(19)? as u32,
+                    drive_folder_id: r.get(20)?,
+                    deadline_at: r.get(21)?,
+                    result_note: r.get(22)?,
+                    created_at: r.get(23)?,
+                    updated_at: r.get(24)?,
                 })
             },
         )

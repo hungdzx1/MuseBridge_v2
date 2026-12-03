@@ -1,6 +1,6 @@
 [package]
 name = "muse-bridge-v2"
-version = "2.2.0"
+version = "2.3.0"
 edition = "2021"
 description = "Bridge v2.2 — Multi-agent delegation, schema-enforced task routing, and private Google Drive storage"
 

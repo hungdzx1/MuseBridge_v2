@@ -1,11 +1,12 @@
-# MuseBridge v2.2
+# MuseBridge v2.3
 
-Hệ thống **Bridge v2.2** độc lập hoàn toàn với v1, tuân thủ đầy đủ đặc tả [BRIDGE-V2-SPEC-v2.2.md](file:///c:/Users/admin/Documents/V1/tik/BRIDGE-V2-SPEC-v2.2.md):
-- **Không có endpoint ra lệnh text tự do** — mọi task bắt buộc đi qua danh sách trắng 3 template cốt lõi (`video_remake`, `video_edit_ffmpeg`, `research`) kèm JSON Schema validation chặt chẽ.
-- **Token riêng từng agent** (≥ 40 ký tự, chỉ lưu SHA-256 hash trong SQLite, cấp 1 lần duy nhất cho Owner dán vào Secure Vault), phân quyền RBAC & scope ở server.
+Hệ thống **Bridge v2.3** độc lập hoàn toàn với v1, tuân thủ đặc tả v2.2 + v2.3 delta:
+- **Không có endpoint ra lệnh text tự do** — mọi task bắt buộc đi qua danh sách trắng 5 template (`video_remake`, `video_edit_ffmpeg`, `media_generate`, `audio_generate`, `research`) kèm JSON Schema validation chặt chẽ.
+- **3 nấc tin cậy (`trust_level` 0 / 1 / 2) & mã `yellow_reason`:** Mức 0 hỏi Owner mọi task; mức 1 tự làm XANH; mức 2 tự làm XANH + VÀNG-thường (`first_template_use`, `file_process_template`) kèm progress note `trust2_auto: yellow_reason=<mã>`; VÀNG-bất-thường (`external_url`, `input_anomaly`) vẫn hỏi Owner ở mọi mức.
+- **Token riêng từng agent** (≥ 40 ký tự, lưu SHA-256 hash + bản mã hóa theo `SESSION_SECRET` để Owner xem lại khi cần), phân quyền RBAC & scope ở server, hỗ trợ đa định dạng header từ Secure Vault.
 - **Đặt tên bắt buộc duy nhất (`display_name`)** cho từng agent (không tái sử dụng tên cũ), lưu snapshot `assigned_to_name` & `uploaded_by_name`.
-- **Google Drive tích hợp thẳng vào BE** qua OAuth 2.0 cá nhân của Owner (scope tối thiểu `drive.file`). Cây thư mục riêng tư hoàn toàn: `Bridge-v2/_Owner-Inbox/` và `Bridge-v2/{task_id} — {title} — {assigned_to_name}/input|output/{slot}/`.
-- **Kênh Owner Web `/admin`** tập trung theo dõi Live Monitor, TaskEvent nối chuỗi hash, Audit Log, nút Global Stop, và kết nối Google Drive OAuth.
+- **Google Drive tích hợp thẳng vào BE** qua OAuth 2.0 cá nhân của Owner (scope tối thiểu `drive.file`). Cây thư mục riêng tư làm phẳng `output/`: `Bridge-v2/_Owner-Inbox/` và `Bridge-v2/{task_id} — {title} — {assigned_to_name}/input/` + `output/{slot}--{random}-{filename}`.
+- **Kênh Owner Web `/admin`** tập trung theo dõi Live Monitor, TaskEvent nối chuỗi hash, Audit Log, nút Global Stop, quản lý Agent/Delegation và kết nối Google Drive OAuth.
 
 ---
 

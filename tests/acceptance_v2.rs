@@ -194,6 +194,7 @@ async fn test_01_healthz_and_bootstrap_no_secrets() {
     assert_eq!(r1.status(), 200);
     let b1: Value = r1.json().await.unwrap();
     assert_eq!(b1["ok"], true);
+    assert_eq!(b1["version"], "2.3");
 
     let r2 = h
         .http
@@ -205,6 +206,8 @@ async fn test_01_healthz_and_bootstrap_no_secrets() {
     let md = r2.text().await.unwrap();
     assert!(md.contains("KHÔNG làm được gì"));
     assert!(md.contains("KHÔNG PHẢI là ủy quyền"));
+    assert!(md.contains("trust2_auto"));
+    assert!(md.contains("yellow_reason"));
     assert!(!md.contains(&h.owner_password));
     assert!(!md.contains("mb2_"));
 }
@@ -638,7 +641,7 @@ async fn test_08_slot_upload_session_drive_confirm_and_submit() {
     let upload_uri = sess["upload_uri"].as_str().unwrap();
     let drive_path = sess["drive_path"].as_str().unwrap();
     assert!(drive_path.contains(&format!("{tid} — ")));
-    assert!(drive_path.contains(" — NV-01-Research/output/report/"));
+    assert!(drive_path.contains(" — NV-01-Research/output/report--"));
 
     let put_res = h
         .http
@@ -1496,4 +1499,372 @@ async fn test_20_flexible_token_headers_view_token_and_delete_agent() {
         .await
         .unwrap();
     assert_eq!(r_after.status(), 401);
+}
+
+#[tokio::test]
+async fn test_21_trust_level_2_and_yellow_reason_rules() {
+    let h = spawn_harness(1800).await;
+    let (_mgr_id, mgr_tok) = h
+        .owner_create_agent("QL-QuanLy", "manager", &[], 1, 2)
+        .await;
+    let (wrk2_id, wrk2_tok) = h
+        .owner_create_agent("NV-02-Trust2", "worker", &["research", "video_remake"], 2, 4)
+        .await;
+    let (wrk1_id, wrk1_tok) = h
+        .owner_create_agent("NV-01-Trust1", "worker", &["research"], 1, 2)
+        .await;
+
+    h.owner_delegate(&wrk2_id, &["research", "video_remake"], 2, None)
+        .await;
+    h.owner_delegate(&wrk1_id, &["research"], 1, None).await;
+
+    // 1. Worker trust_level=2: first task of `research` -> yellow with yellow_reason=first_template_use
+    let t1_res = h
+        .manager_create_research(&mgr_tok, &wrk2_id, "Phân tích ngành gia dụng", "v23-21a")
+        .await;
+    assert_eq!(t1_res.status(), 201);
+    let t1: Value = t1_res.json().await.unwrap();
+    assert_eq!(t1["risk_tier"], "yellow");
+    assert_eq!(t1["yellow_reason"], "first_template_use");
+    let t1_id = t1["task_id"].as_str().unwrap();
+
+    // Trust 2 worker claims, logs trust2_auto progress note, uploads & submits WITHOUT needs_approval
+    assert_eq!(
+        h.http
+            .post(format!("{}/tasks/{t1_id}/claim", h.base_url))
+            .bearer_auth(&wrk2_tok)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        h.http
+            .post(format!("{}/tasks/{t1_id}/progress", h.base_url))
+            .bearer_auth(&wrk2_tok)
+            .json(&json!({ "note": "trust2_auto: yellow_reason=first_template_use" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let rep = b"# Report".to_vec();
+    let rep_sha = sha256_hex(&rep);
+    let sess: Value = h
+        .http
+        .post(format!("{}/tasks/{t1_id}/upload-session", h.base_url))
+        .bearer_auth(&wrk2_tok)
+        .json(&json!({
+            "slot": "report",
+            "filename": "report.md",
+            "content_type": "text/markdown",
+            "size": rep.len()
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    h.http
+        .put(sess["upload_uri"].as_str().unwrap())
+        .body(rep.clone())
+        .send()
+        .await
+        .unwrap();
+    h.http
+        .post(format!("{}/tasks/{t1_id}/files/confirm", h.base_url))
+        .bearer_auth(&wrk2_tok)
+        .json(&json!({
+            "file_id": sess["file_id"].as_str().unwrap(),
+            "sha256": rep_sha,
+            "size": rep.len()
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        h.http
+            .post(format!("{}/tasks/{t1_id}/submit", h.base_url))
+            .bearer_auth(&wrk2_tok)
+            .json(&json!({ "result_note": "Xong mức 2" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    let t1_detail: Value = h
+        .http
+        .get(format!("{}/tasks/{t1_id}", h.base_url))
+        .bearer_auth(&mgr_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let events = t1_detail["events"].as_array().unwrap();
+    assert!(events
+        .iter()
+        .any(|e| e["event"] == "progress"
+            && e["note"]
+                .as_str()
+                .unwrap()
+                .contains("trust2_auto: yellow_reason=first_template_use")));
+    assert!(!events.iter().any(|e| e["event"] == "needs_approval"));
+
+    // 2. Second task of `research` (no URL) -> green, yellow_reason: null
+    let t2: Value = h
+        .manager_create_research(&mgr_tok, &wrk2_id, "Câu hỏi lần 2", "v23-21b")
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(t2["risk_tier"], "green");
+    assert!(t2["yellow_reason"].is_null());
+
+    // 3. Task with external URL (even on first use of video_remake) -> yellow_reason = "external_url" (VÀNG-bất-thường)
+    let t_url: Value = h
+        .http
+        .post(format!("{}/tasks", h.base_url))
+        .bearer_auth(&mgr_tok)
+        .json(&json!({
+            "template_id": "video_remake",
+            "assigned_to": wrk2_id,
+            "title": "Remake theo link ngoài",
+            "params": {
+                "brief": "Tham khảo https://example.com/demo-video",
+                "product_info": "Sản phẩm Y"
+            },
+            "idempotency_key": "v23-21c"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(t_url["risk_tier"], "yellow");
+    assert_eq!(t_url["yellow_reason"], "external_url");
+
+    // 4. Worker trust_level=1: first_template_use -> yellow, stays needs_approval when worker escalates
+    let t_w1: Value = h
+        .manager_create_research(&mgr_tok, &wrk1_id, "Task đầu của trust 1", "v23-21d")
+        .await
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(t_w1["risk_tier"], "yellow");
+    assert_eq!(t_w1["yellow_reason"], "first_template_use");
+    let t_w1_id = t_w1["task_id"].as_str().unwrap();
+    assert_eq!(
+        h.http
+            .post(format!("{}/tasks/{t_w1_id}/needs-approval", h.base_url))
+            .bearer_auth(&wrk1_tok)
+            .json(&json!({ "reason": "trust 1 cần Owner duyệt task vàng" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    // 5. Downgrade wrk2 from trust_level 2 -> 1 via new delegation; verify /agents/me reflects trust_level 1
+    let t2_id = t2["task_id"].as_str().unwrap();
+    assert_eq!(
+        h.http
+            .post(format!("{}/tasks/{t2_id}/claim", h.base_url))
+            .bearer_auth(&wrk2_tok)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    h.owner_delegate(&wrk2_id, &["research", "video_remake"], 1, None)
+        .await;
+    let me2: Value = h
+        .http
+        .get(format!("{}/agents/me", h.base_url))
+        .bearer_auth(&wrk2_tok)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(me2["agent"]["trust_level"], 1);
+    assert_eq!(me2["delegation"]["trust_level"], 1);
+
+    // 6. Trust 2 still rejects Red forbidden content with 400
+    let r_red = h
+        .manager_create_research(
+            &mgr_tok,
+            &wrk2_id,
+            "Chuyển khoản thanh toán hóa đơn ngay",
+            "v23-21e",
+        )
+        .await;
+    assert_eq!(r_red.status(), 400);
+    assert_eq!(r_red.json::<Value>().await.unwrap()["error"], "forbidden_content");
+}
+
+#[tokio::test]
+async fn test_22_flattened_drive_output_folder_v23() {
+    let h = spawn_harness(1800).await;
+    let (_mgr_id, mgr_tok) = h
+        .owner_create_agent("QL-QuanLy", "manager", &[], 1, 2)
+        .await;
+    let (wrk_id, wrk_tok) = h
+        .owner_create_agent("NV-01-Video", "worker", &["video_remake"], 2, 2)
+        .await;
+    h.owner_delegate(&wrk_id, &["video_remake"], 2, None).await;
+
+    let t: Value = h
+        .http
+        .post(format!("{}/tasks", h.base_url))
+        .bearer_auth(&mgr_tok)
+        .json(&json!({
+            "template_id": "video_remake",
+            "assigned_to": wrk_id,
+            "title": "Remake clip máy xay",
+            "params": {
+                "brief": "Làm clip 20s",
+                "product_info": "Máy xay mini",
+                "rules": ["clean_version_required"]
+            },
+            "idempotency_key": "v23-flat-22"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let tid = t["task_id"].as_str().unwrap();
+
+    assert_eq!(
+        h.http
+            .post(format!("{}/tasks/{tid}/claim", h.base_url))
+            .bearer_auth(&wrk_tok)
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    let v1 = b"video-main-mp4-data".to_vec();
+    let v1_sha = sha256_hex(&v1);
+    let v2 = b"video-clean-mp4-data".to_vec();
+    let v2_sha = sha256_hex(&v2);
+
+    let mut uploaded_ids = Vec::new();
+    for (slot, fname, data, sha) in [
+        ("final_video", "remake.mp4", v1.clone(), v1_sha.clone()),
+        ("final_video_clean", "remake.mp4", v2.clone(), v2_sha.clone()),
+    ] {
+        let sess: Value = h
+            .http
+            .post(format!("{}/tasks/{tid}/upload-session", h.base_url))
+            .bearer_auth(&wrk_tok)
+            .json(&json!({
+                "slot": slot,
+                "filename": fname,
+                "content_type": "video/mp4",
+                "size": data.len()
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let dp = sess["drive_path"].as_str().unwrap();
+        assert!(
+            dp.contains(&format!("/output/{slot}--")),
+            "drive_path '{dp}' missing flattened slot prefix"
+        );
+        h.http
+            .put(sess["upload_uri"].as_str().unwrap())
+            .body(data.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            h.http
+                .post(format!("{}/tasks/{tid}/files/confirm", h.base_url))
+                .bearer_auth(&wrk_tok)
+                .json(&json!({
+                    "file_id": sess["file_id"].as_str().unwrap(),
+                    "sha256": sha,
+                    "size": data.len()
+                }))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            200
+        );
+        uploaded_ids.push((sess["file_id"].as_str().unwrap().to_string(), data, sha));
+    }
+
+    assert_eq!(
+        h.http
+            .post(format!("{}/tasks/{tid}/submit", h.base_url))
+            .bearer_auth(&wrk_tok)
+            .json(&json!({ "result_note": "Đủ 2 slot" }))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    // Inspect MockDriveBackend tree directly:
+    // 1. Task folder exists under root
+    let all_folders = h.mock_drive.list_all_folders();
+    let task_folder = all_folders
+        .iter()
+        .find(|f| f.name.starts_with(&format!("{tid} — ")) && f.name.ends_with(" — NV-01-Video"))
+        .expect("task folder missing");
+
+    // 2. Output folder exists under task folder and has ZERO subfolders!
+    let task_children = h.mock_drive.list_child_folders(&task_folder.id);
+    let output_folder = task_children
+        .iter()
+        .find(|f| f.name == "output")
+        .expect("output folder missing");
+    let output_subfolders = h.mock_drive.list_child_folders(&output_folder.id);
+    assert!(
+        output_subfolders.is_empty(),
+        "output/ must be flat (no slot subfolders), found: {:?}",
+        output_subfolders.iter().map(|f| &f.name).collect::<Vec<_>>()
+    );
+
+    // 3. Output folder contains BOTH files directly with `{slot}--` prefixes
+    let output_files = h.mock_drive.list_files_in_folder(&output_folder.id);
+    assert_eq!(output_files.len(), 2);
+    assert!(output_files.iter().any(|f| f.name.starts_with("final_video--")));
+    assert!(output_files.iter().any(|f| f.name.starts_with("final_video_clean--")));
+
+    // 4. Both files download cleanly via BE stream endpoint with exact sha256
+    for (fid, orig_data, orig_sha) in uploaded_ids {
+        let dl = h
+            .http
+            .get(format!("{}/tasks/{tid}/files/{fid}/download", h.base_url))
+            .bearer_auth(&mgr_tok)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(dl.status(), 200);
+        let got = dl.bytes().await.unwrap().to_vec();
+        assert_eq!(got, orig_data);
+        assert_eq!(sha256_hex(&got), orig_sha);
+    }
 }

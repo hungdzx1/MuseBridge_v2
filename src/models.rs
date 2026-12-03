@@ -90,6 +90,36 @@ pub struct OutputSlotSpec {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum YellowReason {
+    FirstTemplateUse,
+    FileProcessTemplate,
+    ExternalUrl,
+    InputAnomaly,
+}
+
+impl YellowReason {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            YellowReason::FirstTemplateUse => "first_template_use",
+            YellowReason::FileProcessTemplate => "file_process_template",
+            YellowReason::ExternalUrl => "external_url",
+            YellowReason::InputAnomaly => "input_anomaly",
+        }
+    }
+
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "first_template_use" => Some(YellowReason::FirstTemplateUse),
+            "file_process_template" => Some(YellowReason::FileProcessTemplate),
+            "external_url" => Some(YellowReason::ExternalUrl),
+            "input_anomaly" => Some(YellowReason::InputAnomaly),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum RiskTier {
     Green,
     Yellow,
@@ -183,6 +213,7 @@ pub struct Task {
     pub assigned_to_name: String,
     pub delegation_id: String,
     pub risk_tier: RiskTier,
+    pub yellow_reason: Option<YellowReason>,
     pub params: Value,
     pub input_files: Vec<String>,
     pub output_slots: Vec<OutputSlotSpec>,

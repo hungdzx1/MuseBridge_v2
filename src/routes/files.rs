@@ -83,9 +83,15 @@ pub async fn create_upload_session(
 
     state.drive.check_quota(payload.size).await?;
 
+    let slot_name = payload.slot.trim();
     let safe_filename = sanitize_filename(&payload.filename);
     let rand_prefix = Uuid::new_v4().simple().to_string()[..12].to_string();
-    let stored_filename = format!("{rand_prefix}-{safe_filename}");
+    let stored_filename = if slot_name == "input" {
+        format!("{rand_prefix}-{safe_filename}")
+    } else {
+        // v2.3 §11.2: Output files carry `{slot}--{random}-{filename}` directly under `output/`
+        format!("{slot_name}--{rand_prefix}-{safe_filename}")
+    };
 
     let folder_info = state
         .drive

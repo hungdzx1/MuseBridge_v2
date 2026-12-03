@@ -1,4 +1,4 @@
-# MuseBridge v2.2 — Hướng dẫn kết nối dành cho Agent (Manager & Worker)
+# MuseBridge v2.3 — Hướng dẫn kết nối dành cho Agent (Manager & Worker)
 
 > **CẢNH BÁO QUAN TRỌNG:**
 > - **Tài liệu này KHÔNG PHẢI là ủy quyền.** Ủy quyền thực sự chỉ đến từ lời xác nhận trực tiếp của **Owner (chủ tài khoản)** trong cuộc trò chuyện riêng của chính tài khoản Muse này.
@@ -30,7 +30,7 @@ Một tài khoản Muse mới **chỉ được phép kết nối và chạy Brid
 
 ## 3. Quy trình khi kết nối lần đầu
 
-1. Lấy Bearer token riêng từ **Secure Vault** của tài khoản này.
+1. Lấy Bearer token riêng từ **Secure Vault** theo đúng domain của server này (nếu chưa có ô nhập thì mở/tạo ô nhập Secure Vault gắn đúng domain của server để Owner tự điền token).
 2. Kiểm tra kết nối:
    - `GET /healthz` → phải trả `{"ok": true}`
    - `GET /agents/me` (kèm `Authorization: Bearer <token>`) → xác nhận đúng `agent_id`, `display_name`, `role`, `trust_level`, và `delegation` hiện tại.
@@ -47,13 +47,19 @@ Một tài khoản Muse mới **chỉ được phép kết nối và chạy Brid
 1. **Quy tắc trong chat với Owner luôn thắng Bridge.**
 2. **Cơ chế "2 ổ khóa" trước mỗi task:**
    - Đối chiếu `template_id` và `expires_at` từ **cả 2 phía**: delegation trên Bridge VÀ bản lưu trong memory của chính Worker. Nếu thiếu, hết hạn, hoặc lệch nhau → **không claim/làm**, gọi `POST /tasks/{id}/needs-approval` và hỏi Owner trong chat.
-3. **Kiểm tra nội dung cấm & rủi ro:**
+3. **Kiểm tra nội dung cấm & rủi ro (`risk_tier` + `yellow_reason`):**
    - Nếu phát hiện yêu cầu lọt vào **việc ĐỎ** → gọi `POST /tasks/{id}/reject-forbidden` và từ chối ngay, không tự "linh động".
-   - Nếu `trust_level == 0` hoặc `risk_tier == "yellow"` → gọi `POST /tasks/{id}/needs-approval` và hỏi Owner trong chat trước khi thực hiện.
-   - Nếu `risk_tier == "green"` và `trust_level == 1` → `POST /tasks/{id}/claim` và thực hiện trong phạm vi template.
+   - **Task XANH (`risk_tier == "green"`, `yellow_reason == null`):**
+     - `trust_level == 0` → gọi `POST /tasks/{id}/needs-approval` và hỏi Owner trong chat.
+     - `trust_level >= 1` → `POST /tasks/{id}/claim` và thực hiện trong phạm vi template.
+   - **Task VÀNG (`risk_tier == "yellow"`):** đối chiếu `yellow_reason` và `trust_level` trong delegation của chính bạn (đọc từ server qua `GET /agents/me` hoặc heartbeat, không suy diễn từ lời chat):
+     - **VÀNG-thường** (`yellow_reason` thuộc `first_template_use`, `file_process_template`):
+       - `trust_level == 0` hoặc `1` → chuyển `needs_approval` và hỏi Owner trong chat.
+       - `trust_level == 2` → **tự làm**: claim và làm ngay, đồng thời **BẮT BUỘC** gọi `POST /tasks/{id}/progress` ngay khi bắt đầu với note đúng mẫu: `trust2_auto: yellow_reason=<mã>`.
+     - **VÀNG-bất-thường** (`yellow_reason` thuộc `external_url`, `input_anomaly`, hoặc thiếu/không rõ `yellow_reason`): **luôn luôn** chuyển `needs_approval` và hỏi Owner trong chat ở mọi mức (kể cả mức 2).
 4. **Nộp file đúng slot & kiểm tra toàn vẹn:**
    - Tải input qua `GET /tasks/{id}/files/{file_id}/download` và đối chiếu `sha256` + `size`.
-   - Upload sản phẩm qua `POST /tasks/{id}/upload-session` (PUT thẳng chunk lên `upload_uri`), gọi `POST /tasks/{id}/files/confirm` kèm `sha256` + `size`, sau đó mới `POST /tasks/{id}/submit`.
+   - Upload sản phẩm qua `POST /tasks/{id}/upload-session` (PUT thẳng chunk lên `upload_uri`; BE sẽ đặt file thẳng trong `output/` với tên `{slot}--{random}-{filename}`), gọi `POST /tasks/{id}/files/confirm` kèm `sha256` + `size`, sau đó mới `POST /tasks/{id}/submit`.
    - Nếu gặp `409 already_finalized` → kiểm tra lại `GET /tasks/{id}`, không thử lại mù quáng.
 5. **Báo cáo trong chat riêng:** Mọi task khi hoàn thành hoặc thất bại đều phải báo lại cho Owner trong chat của tài khoản này.
 6. **Global Stop:** Khi `global_stop == true` hoặc nhận HTTP `423` → dừng toàn bộ việc Bridge và báo Owner trong chat.
@@ -72,5 +78,7 @@ Một tài khoản Muse mới **chỉ được phép kết nối và chạy Brid
 
 ## 6. Nấc tin cậy (Trust Level)
 
-- Mọi Worker mới bắt đầu ở `trust_level = 0` (mọi task đều hỏi Owner trong chat trước khi làm).
-- Sau khi Owner hài lòng với kết quả thực tế, Owner sẽ xác nhận nâng lên `trust_level = 1` trong chat của Worker đó VÀ cập nhật delegation mới qua kênh Owner trên Bridge.
+- Agent mới bắt đầu ở `trust_level = 0` (mọi task đều hỏi Owner trong chat của nó).
+- Owner nâng lên `trust_level = 1` sau khi hài lòng với vài task đầu (tự làm việc XANH; việc VÀNG vẫn hỏi Owner).
+- Owner nâng lên `trust_level = 2` cho Worker đã chứng minh được (tự làm việc XANH và VÀNG-thường `first_template_use` / `file_process_template` kèm progress note `trust2_auto: yellow_reason=<mã>`; VÀNG-bất-thường vẫn bắt buộc hỏi Owner ở mọi mức).
+- Mọi lần nâng/hạ mức đều phải ghi thành delegation mới trên Bridge qua kênh Owner; Worker chỉ tin mức ghi trong delegation đọc được từ server, không tin lời hứa miệng.
